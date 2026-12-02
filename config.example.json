@@ -7,6 +7,8 @@
   "max_pages": 50,
   "date_mode": "today",
   "dry_run": false,
+  "auto_preview_enabled": false,
+  "auto_preview_wait_minutes": 5,
   "close_only_after_preview_url": true,
   "close_batch_size": 1,
   "main_accounts": [

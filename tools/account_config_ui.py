@@ -5,9 +5,13 @@ import re
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
+from account_balance import BALANCE_PLATFORMS, DEFAULT_BALANCE_PLATFORM
 from config_validation import validate_monitor_config
+
+
+BALANCE_PLATFORM_KEYS = {label: key for key, label in BALANCE_PLATFORMS.items()}
 
 
 def _load_json(path):
@@ -59,7 +63,11 @@ def load_config_for_edit(path):
     raw = path.read_text(encoding="utf-8-sig", errors="replace") if path.exists() else ""
     prefix = raw.split('"main_accounts"', 1)[0]
     recovered = {}
-    for field in ("check_interval_seconds", "parallel_browser_count", "per_advertiser_port_base", "page_size", "max_pages", "redirect_uri"):
+    fields = (
+        "check_interval_seconds", "parallel_browser_count", "per_advertiser_port_base",
+        "page_size", "max_pages", "redirect_uri", "balance_platform",
+    )
+    for field in fields:
         found = re.search(r'"' + re.escape(field) + r'"\s*:\s*("(?:[^"\\]|\\.)*"|\d+|true|false|null)', prefix, re.I)
         if found:
             try:
@@ -80,8 +88,66 @@ def save_config(path, config):
     temp.replace(path)
 
 
+def _read_preview_config(path):
+    try:
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise ValueError("无法读取现有配置，请先检查配置文件。") from exc
+    if not isinstance(config, dict):
+        raise ValueError("无法读取现有配置，请先检查配置文件。")
+    return config
+
+
+def auto_preview_controls(parent, config_file, config, preview_settings, on_saved):
+    frame = ttk.Frame(parent)
+    enabled = tk.BooleanVar(master=frame, value=config.get("auto_preview_enabled") is True)
+    wait = tk.StringVar(master=frame, value=str(preview_settings.preview_wait_minutes(config)).removesuffix(".0"))
+
+    def save_enabled():
+        checked = enabled.get()
+        previous = not checked
+        try:
+            latest = _read_preview_config(config_file)
+            previous = latest.get("auto_preview_enabled") is True
+            latest["auto_preview_enabled"] = checked
+            save_config(config_file, latest)
+        except (OSError, ValueError) as exc:
+            enabled.set(previous)
+            messagebox.showerror("保存失败", str(exc), parent=parent.winfo_toplevel())
+            return
+        state = "开启" if checked else "关闭"
+        on_saved(f"自动点击预览已{state}，下轮检测生效。")
+
+    def save_wait():
+        try:
+            minutes = preview_settings.parse_preview_wait_minutes(wait.get())
+        except ValueError:
+            messagebox.showerror("等待时间无效", "请输入大于等于 0 的有限数字。", parent=parent.winfo_toplevel())
+            return
+        try:
+            latest = _read_preview_config(config_file)
+            latest[preview_settings.PREVIEW_WAIT_MINUTES_KEY] = minutes
+            save_config(config_file, latest)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("保存失败", str(exc), parent=parent.winfo_toplevel())
+            return
+        formatted = str(minutes).removesuffix(".0")
+        wait.set(formatted)
+        on_saved(f"自动预览等待时间已保存为 {formatted} 分钟，下轮检测生效。")
+
+    ttk.Checkbutton(frame, text="自动点击预览", variable=enabled, command=save_enabled).pack(side="left")
+    ttk.Label(frame, text="等待（分钟）").pack(side="left", padx=(8, 3))
+    ttk.Entry(frame, textvariable=wait, width=8).pack(side="left")
+    ttk.Button(frame, text="保存等待", command=save_wait).pack(side="left", padx=(6, 0))
+    return enabled, frame
+
+
 def _ids(value):
-    return [part.strip() for part in re.split(r"[\s,，;；]+", value or "") if part.strip()]
+    if isinstance(value, (list, tuple)):
+        value = "\n".join(str(part) for part in value)
+    return [part for part in re.split(r"[\s,，;；]+", str(value or "")) if part]
 
 
 class AccountConfigDialog:
@@ -90,12 +156,11 @@ class AccountConfigDialog:
         self.module_loader = module_loader
         self.after_save = after_save
         self.config, recovered = load_config_for_edit(self.config_file)
-        self.accounts = [dict(x) for x in self.config.get("main_accounts", []) if isinstance(x, dict)]
+        self.accounts = [dict(x) for x in (self.config.get("main_accounts") or []) if isinstance(x, dict)]
         self.selected = None
         self.window = tk.Toplevel(parent)
-        self.window.title("账户与千川接口配置")
+        self.window.title("账户与接口配置")
         self.window.geometry("980x650")
-        self.window.minsize(850, 560)
         self.window.transient(parent)
         self.window.grab_set()
         text = "软件内保存的账户为准。删除账户不会删除其浏览器登录资料或 Token。"
@@ -104,9 +169,12 @@ class AccountConfigDialog:
         tk.Label(self.window, text=text, fg="#9a5a00", anchor="w").pack(fill="x", padx=14, pady=(12, 6))
         self._build()
         if self.accounts:
+            self._refresh_list()
             self.choose(0)
         else:
-            self.add_account()
+            self.add_account(from_legacy=True)
+        self.window.update_idletasks()
+        self.window.minsize(850, max(560, self.window.winfo_reqheight()))
 
     def _build(self):
         body = tk.Frame(self.window)
@@ -126,8 +194,9 @@ class AccountConfigDialog:
         fields = [
             ("name", "主账户名称", False),
             ("advertiser_ids", "投放账户 ID（可多个，逗号或换行分隔）", False),
-            ("app_id", "千川 App ID", False),
-            ("app_secret", "千川 App Secret", True),
+            ("balance_platform", "余额查询平台", False),
+            ("app_id", "App ID", False),
+            ("app_secret", "App Secret", True),
             ("redirect_uri", "授权回调地址", False),
             ("callback_url", "授权回调完整链接 / auth_code", False),
             ("access_token", "access_token（可选）", True),
@@ -135,7 +204,12 @@ class AccountConfigDialog:
         ]
         for index, (key, label, secret) in enumerate(fields):
             tk.Label(right, text=label, anchor="w").grid(row=index, column=0, sticky="w", pady=5)
-            widget = tk.Text(right, height=3, wrap="word") if key == "advertiser_ids" else tk.Entry(right, show="*" if secret else "")
+            if key == "balance_platform":
+                widget = ttk.Combobox(right, values=tuple(BALANCE_PLATFORM_KEYS), state="readonly")
+            elif key == "advertiser_ids":
+                widget = tk.Text(right, height=3, wrap="word")
+            else:
+                widget = tk.Entry(right, show="*" if secret else "")
             widget.grid(row=index, column=1, sticky="ew", pady=5, padx=(12, 0))
             self.widgets[key] = widget
         self.enabled = tk.BooleanVar(value=True)
@@ -155,7 +229,10 @@ class AccountConfigDialog:
 
     def _set(self, key, value):
         widget = self.widgets[key]
-        if isinstance(widget, tk.Text):
+        if key == "balance_platform":
+            platform = value.strip().lower()
+            widget.set(BALANCE_PLATFORMS.get(platform, "请选择余额查询平台"))
+        elif isinstance(widget, tk.Text):
             widget.delete("1.0", "end")
             widget.insert("1.0", value or "")
         else:
@@ -176,21 +253,38 @@ class AccountConfigDialog:
             value = self._get(key)
             if key == "advertiser_ids":
                 item[key] = _ids(value)
+            elif key == "balance_platform":
+                if value in BALANCE_PLATFORM_KEYS:
+                    item[key] = BALANCE_PLATFORM_KEYS[value]
             elif value:
                 item[key] = value
         item["enabled"] = self.enabled.get()
         item["allow_close"] = self.allow_close.get()
 
-    def add_account(self):
+    def add_account(self, *, from_legacy=False):
         self.persist()
         index = len(self.accounts) + 1
         ports = {int(x.get("chrome_debug_port", 0) or 0) for x in self.accounts}
         port = 9222 if not ports else max(9302, max(ports) + 1)
-        self.accounts.append({
+        account = {
             "id": f"main_{index:02d}", "name": f"主账户{index:02d}", "enabled": True, "allow_close": True,
+            "balance_platform": DEFAULT_BALANCE_PLATFORM,
             "advertiser_ids": [], "chrome_debug_port": port, "chrome_profile_dir": f"chrome-profiles/main_{index:02d}",
             "token_file": f"tokens/main_{index:02d}.json", "app_id": "", "app_secret": "", "redirect_uri": self.config.get("redirect_uri", ""),
-        })
+        }
+        if from_legacy:
+            account["balance_platform"] = self.config.get("balance_platform", DEFAULT_BALANCE_PLATFORM)
+            advertiser_ids = _ids(self.config.get("advertiser_ids"))
+            if advertiser_ids:
+                account.update(
+                    name=self.config.get("main_account_name") or account["name"],
+                    advertiser_ids=advertiser_ids,
+                    allow_close=self.config.get("allow_close", True),
+                    chrome_debug_port=self.config.get("chrome_debug_port") or port,
+                    chrome_profile_dir=self.config.get("chrome_profile_dir") or "chrome-debug-profile",
+                    token_file=self.config.get("token_file") or "oceanengine_tokens.json",
+                )
+        self.accounts.append(account)
         self._refresh_list()
         self.choose(len(self.accounts) - 1)
 
@@ -220,7 +314,9 @@ class AccountConfigDialog:
         self.listbox.selection_set(index)
         item = self.accounts[index]
         for key in self.widgets:
-            value = "\n".join(item.get(key) or []) if key == "advertiser_ids" else item.get(key, "")
+            value = item.get(key, DEFAULT_BALANCE_PLATFORM if key == "balance_platform" else "")
+            if key == "advertiser_ids":
+                value = "\n".join(_ids(value))
             self._set(key, str(value or ""))
         self.enabled.set(item.get("enabled", True) is not False)
         self.allow_close.set(item.get("allow_close", True) is not False)
@@ -231,7 +327,7 @@ class AccountConfigDialog:
             item = dict(old)
             item["id"] = str(item.get("id") or f"main_{index:02d}")
             item["name"] = str(item.get("name") or item["id"])
-            item["advertiser_ids"] = _ids("\n".join(item.get("advertiser_ids") or []))
+            item["advertiser_ids"] = _ids(item.get("advertiser_ids"))
             item["chrome_debug_port"] = int(item.get("chrome_debug_port") or (9222 if index == 1 else 9300 + index))
             item["chrome_profile_dir"] = item.get("chrome_profile_dir") or f"chrome-profiles/{item['id']}"
             item["token_file"] = item.get("token_file") or f"tokens/{item['id']}.json"
@@ -280,10 +376,11 @@ class AccountConfigDialog:
                 return False
         self.config, self.accounts = config, accounts
         self._refresh_list()
+        self.listbox.selection_set(self.selected)
         if self.after_save:
             self.after_save()
         if not quiet:
-            messagebox.showinfo("保存成功", "账户和千川接口信息已保存。停止并重新启动监控后生效。", parent=self.window)
+            messagebox.showinfo("保存成功", "账户和接口配置已保存。监控设置将在下次启动监控时生效。", parent=self.window)
         return True
 
     def save_and_exchange(self):

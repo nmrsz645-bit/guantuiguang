@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -10,8 +11,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
+
+from preview_settings import preview_wait_minutes
+from preview_tabs import close_preview_tab, create_preview_tab, find_preview_tab, is_preview_tab
+from unit_list_refresh import refresh_unit_list
+from unit_preview_browser import close_unit_preview, open_unit_preview, owns_unit_preview
 
 try:
     import websocket
@@ -24,6 +31,8 @@ except Exception:
 ROOT = Path(os.environ.get("OCEANENGINE_ROOT") or Path(__file__).resolve().parent)
 CONFIG_FILE = ROOT / "config.json"
 STATE_WRITE_LOCK = threading.Lock()
+STATE_SAVE_PENDING = threading.Event()
+STATE_REPLACE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
 TOKEN_REFRESH_LOCK = threading.Lock()
 LOG_DIR = ROOT / "rizhi"
 DATA_DIR = ROOT / "data"
@@ -38,6 +47,17 @@ HEARTBEAT_SECONDS = int(os.getenv("OCEANENGINE_HEARTBEAT_SECONDS", "60"))
 AUTO_AUTH_TIMEOUT_SECONDS = int(os.getenv("OCEANENGINE_AUTO_AUTH_TIMEOUT_SECONDS", "240"))
 LOG_RETENTION_HOURS = int(os.getenv("OCEANENGINE_LOG_RETENTION_HOURS", "72"))
 LOG_CLEANUP_INTERVAL_SECONDS = 60 * 60
+PREVIEW_HOLD_SECONDS = 5 * 60
+PREVIEW_RETRY_SECONDS = 5 * 60
+PREVIEW_MAX_ATTEMPTS = 3
+PREVIEW_ADAPTER_REVISION = 7
+PREVIEW_TAB_BACKOFF_SECONDS = 60
+PREVIEW_TAB_CLOSE_REVISION = 2
+PREVIEW_TAB_CLOSE_RETRY_SECONDS = 40
+PREVIEW_TABS_PER_BROWSER = 3
+LISTING_REFRESH_SECONDS = 40
+_listing_refresh_times = {}
+_preview_starting_ports = set()
 _last_log_cleanup = 0.0
 
 
@@ -243,11 +263,11 @@ except Exception:
 
 
 def load_state():
-    if not STATE_FILE.exists():
-        return {"units": {}, "last_cycle": None}
     try:
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception:
+    except FileNotFoundError:
+        return {"units": {}, "last_cycle": None}
+    except (json.JSONDecodeError, UnicodeDecodeError):
         backup = STATE_FILE.with_suffix(f".broken-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
         STATE_FILE.replace(backup)
         log("状态文件损坏，已备份并重建", backup=str(backup))
@@ -256,10 +276,39 @@ def load_state():
 
 def save_state(state):
     with STATE_WRITE_LOCK:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(STATE_FILE)
+        tmp = None
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=STATE_FILE.parent,
+                prefix=f"{STATE_FILE.stem}-", suffix=".tmp", delete=False,
+            ) as stream:
+                tmp = Path(stream.name)
+                json.dump(state, stream, ensure_ascii=False, indent=2)
+            for delay in (*STATE_REPLACE_RETRY_DELAYS, None):
+                try:
+                    tmp.replace(STATE_FILE)
+                    break
+                except OSError as error:
+                    busy = isinstance(error, PermissionError) or getattr(error, "winerror", None) in (5, 32, 33)
+                    if delay is None or not busy:
+                        raise
+                    time.sleep(delay)
+        except OSError as error:
+            if not STATE_SAVE_PENDING.is_set():
+                STATE_SAVE_PENDING.set()
+                with suppress(OSError):
+                    log("监控状态暂时无法保存，暂停新的预览和关单元操作", code=getattr(error, "winerror", None) or error.errno)
+            return False
+        finally:
+            if tmp is not None:
+                with suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+        if STATE_SAVE_PENDING.is_set():
+            STATE_SAVE_PENDING.clear()
+            with suppress(OSError):
+                log("监控状态保存恢复")
+        return True
 
 
 def pid_running(pid):
@@ -394,17 +443,24 @@ def ensure_chrome(config, first_advertiser):
 
 
 class Cdp:
-    def __init__(self, port, advertiser_id):
+    def __init__(self, port, advertiser_id, *, target=None, excluded_targets=(), connect_timeout=60):
         if websocket is None:
             raise RuntimeError("缺少 websocket-client，请先运行 首次安装.bat")
         self.port = port
         self.advertiser_id = str(advertiser_id)
+        self.target = target
+        self.target_id = None
+        self.excluded_targets = frozenset(excluded_targets)
+        self.connect_timeout = connect_timeout
         self.ws = None
         self.next_id = 1
 
     def __enter__(self):
-        target = self.pick_target()
-        self.ws = websocket.create_connection(target["webSocketDebuggerUrl"], timeout=60, suppress_origin=True)
+        target = self.target if self.target is not None else self.pick_target()
+        self.target_id = target.get("id")
+        self.ws = websocket.create_connection(
+            target["webSocketDebuggerUrl"], timeout=self.connect_timeout, suppress_origin=True,
+        )
         self.ws.settimeout(45)
         return self
 
@@ -417,12 +473,23 @@ class Cdp:
 
     def pick_target(self):
         targets = devtools_targets(self.port)
-        pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-        wanted = f"aadvid={self.advertiser_id}"
+        pages = [
+            target for target in targets
+            if target.get("type") == "page"
+            and target.get("webSocketDebuggerUrl")
+            and target.get("id") not in self.excluded_targets
+            and not is_preview_tab(target)
+        ]
+        account_pages = []
         for target in pages:
-            url = target.get("url") or ""
-            if "ad.oceanengine.com" in url and wanted in url:
+            url = urllib.parse.urlsplit(target.get("url") or "")
+            if url.scheme != "https" or url.hostname != "ad.oceanengine.com":
+                continue
+            if urllib.parse.parse_qs(url.query).get("aadvid") != [self.advertiser_id]:
+                continue
+            if url.path.rstrip("/") == "/promotion/promote-manage/ad":
                 return target
+            account_pages.append(target)
         page_url = f"https://ad.oceanengine.com/promotion/promote-manage/ad?aadvid={self.advertiser_id}"
         try:
             target = open_devtools_page(self.port, page_url)
@@ -430,43 +497,45 @@ class Cdp:
             return target
         except Exception:
             pass
+        if account_pages:
+            return account_pages[0]
         for target in pages:
-            if "ad.oceanengine.com" in (target.get("url") or ""):
+            if urllib.parse.urlsplit(target.get("url") or "").hostname == "ad.oceanengine.com":
                 return target
         if pages:
             return pages[0]
         raise RuntimeError("没有找到可调试的 Chrome 页面")
 
-    def eval(self, expression):
+    def command(self, method, params, *, timeout=45):
         msg_id = self.next_id
         self.next_id += 1
-        self.ws.send(json.dumps({
-            "id": msg_id,
-            "method": "Runtime.evaluate",
-            "params": {
-                "expression": expression,
-                "awaitPromise": True,
-                "returnByValue": True,
-                "timeout": 60000,
-            },
-        }))
-        deadline = time.time() + 65
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        self.ws.settimeout(timeout)
+        self.ws.send(json.dumps({"id": msg_id, "method": method, "params": params}))
+        while (remaining := deadline - time.monotonic()) > 0:
+            self.ws.settimeout(remaining)
             try:
                 res = json.loads(self.ws.recv())
-            except Exception as exc:
-                if "timed out" in str(exc).lower():
-                    raise RuntimeError("浏览器接口等待超时 45 秒，已跳过本轮")
-                raise
+            except (websocket.WebSocketTimeoutException, TimeoutError) as exc:
+                raise RuntimeError(f"浏览器接口等待超时 {timeout} 秒，已跳过本轮") from exc
             if res.get("id") != msg_id:
                 continue
-            if "exceptionDetails" in res:
-                raise RuntimeError(json.dumps(res["exceptionDetails"], ensure_ascii=False)[:1200])
-            result = (res.get("result") or {}).get("result") or {}
-            if "value" in result:
-                return result["value"]
-            return result
+            if res.get("error"):
+                raise RuntimeError("浏览器未能执行请求")
+            return res.get("result") or {}
         raise RuntimeError("CDP 执行超时")
+
+    def eval(self, expression, *, timeout=45):
+        reply = self.command("Runtime.evaluate", {
+            "expression": expression,
+            "awaitPromise": True,
+            "returnByValue": True,
+            "timeout": 60000,
+        }, timeout=timeout)
+        if reply.get("exceptionDetails"):
+            raise RuntimeError("浏览器未能执行请求")
+        result = reply.get("result") or {}
+        return result.get("value", result)
 
     def fetch_json(self, path, method="GET", body=None):
         body_js = "undefined" if body is None else json.dumps(body, ensure_ascii=False)
@@ -592,13 +661,9 @@ def is_unit_open(ad):
         "project_status_name",
     ])
     opt = ad.get("ad_opt_status")
-    if opt == 0:
-        return True
-    if any(word in text for word in ["投放中", "启用中"]):
-        return True
-    if any(word in text for word in ["已暂停", "已删除"]):
+    if any(word in text for word in ("已暂停", "已删除")):
         return False
-    return False
+    return opt == 0 or any(word in text for word in ("投放中", "启用中"))
 
 
 def ad_summary(ad):
@@ -630,7 +695,307 @@ def preview_payload_dict(prev):
     return outer
 
 
-def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=False):
+def preview_status(result):
+    outer = response_data_dict(result)
+    payload = preview_payload_dict(result)
+    if (
+        not isinstance(result, dict)
+        or result.get("ok") is not True
+        or not isinstance(result.get("data"), dict)
+        or any(
+            "raw" in data or data.get("code") not in (None, 0, "0")
+            for data in (outer, payload)
+        )
+    ):
+        return "error"
+    for key in ("preview_url", "qr_code_url"):
+        url = payload.get(key)
+        if isinstance(url, str) and url.strip():
+            return "ready"
+    if (
+        outer.get("code") in (0, "0")
+        or isinstance(outer.get("data"), dict)
+        or any(key in payload for key in ("preview_url", "qr_code_url"))
+    ):
+        return "pending"
+    return "error"
+
+
+def active_preview_slots(state, advertiser_id):
+    with STATE_WRITE_LOCK:
+        primary = state.setdefault("active_previews", {})
+        extra = state.setdefault("active_preview_tabs", {})
+        slots = {
+            task["promotion_id"]: (extra, key, task)
+            for key, task in extra.items() if task["advertiser_id"] == advertiser_id
+        }
+        if advertiser_id in primary:
+            task = primary[advertiser_id]
+            slots[task["promotion_id"]] = (primary, advertiser_id, task)
+        return slots
+
+
+def record_blocked_preview_tab(state, advertiser_id, port, tab, promotion_id):
+    state.setdefault("blocked_preview_tabs", {})[f"{port}:{tab['target_id']}"] = {
+        "advertiser_id": advertiser_id, "port": port, "tab": tab,
+        "promotion_id": promotion_id, "retry_at": time.time() + PREVIEW_RETRY_SECONDS,
+        "close_revision": PREVIEW_TAB_CLOSE_REVISION,
+    }
+
+
+def close_queue_preview_tab(port, advertiser_id, tab, promotion_id=None):
+    def verify_owned(target):
+        with Cdp(port, advertiser_id, target=target, connect_timeout=5) as tab_cdp:
+            return owns_unit_preview(tab_cdp, advertiser_id, promotion_id, tab_marker=tab["marker"])
+
+    return close_preview_tab(port, advertiser_id, tab, verify_owned=verify_owned)
+
+
+def finish_unit_preview(cdp, slot, state, advertiser_id, *, qr_ready=False, disable_preview=False):
+    tasks, key, task = slot
+    now = time.time()
+    before_deadline = now < task["close_at"]
+    dedicated = "tab" in task
+    retry_with_new_check = dedicated and task.get("close_revision") != PREVIEW_TAB_CLOSE_REVISION
+    if before_deadline and not (qr_ready or disable_preview):
+        return False
+    if now < task.get("next_close_at", 0) and not retry_with_new_check:
+        return False
+    promotion_id = task["promotion_id"]
+    try:
+        if dedicated:
+            closed = close_queue_preview_tab(task["port"], advertiser_id, task["tab"], promotion_id)
+            result = "closed" if closed else "unavailable"
+        else:
+            result = close_unit_preview(cdp, advertiser_id, promotion_id)
+    except Exception as exc:
+        result = type(exc).__name__
+    with STATE_WRITE_LOCK:
+        if result in ("closed", "already_closed"):
+            tasks.pop(key, None)
+            if disable_preview:
+                message = "自动点击预览已停用，已结束单元预览"
+            else:
+                message = "二维码已生成，单元预览提前结束" if before_deadline else "五分钟预览已结束"
+        else:
+            attempts = task.get("close_attempts", 0) + 1
+            task["close_attempts"] = attempts
+            if dedicated:
+                task["close_revision"] = PREVIEW_TAB_CLOSE_REVISION
+            retry_seconds = PREVIEW_TAB_CLOSE_RETRY_SECONDS if dedicated and (qr_ready or disable_preview) else PREVIEW_RETRY_SECONDS
+            retry_at = time.time() + retry_seconds
+            task["next_close_at"] = min(retry_at, task["close_at"]) if before_deadline else retry_at
+            if attempts >= PREVIEW_MAX_ATTEMPTS:
+                tasks.pop(key, None)
+                if dedicated:
+                    record_blocked_preview_tab(state, advertiser_id, task["port"], task["tab"], promotion_id)
+            message = "关闭单元预览弹窗失败"
+        released = key not in tasks
+    log(message, advertiser_id=advertiser_id, promotion_id=promotion_id, result=result)
+    return released
+
+
+def open_preview_in_new_tab(port, advertiser_id, promotion_id, *, existing_targets, on_created):
+    try:
+        tab = create_preview_tab(port, advertiser_id, limit=PREVIEW_TABS_PER_BROWSER, existing_targets=existing_targets)
+    except Exception:
+        return "tab_create_failed", None
+    if tab is None:
+        return "tab_capacity", None
+
+    ready_script = """
+        document.readyState !== "loading" && Boolean(
+            document.querySelector(".oc-promotion-operation-more-action,"
+                + "input[placeholder='输入单元ID或名称后回车搜索'],"
+                + "input[placeholder='输入单元ID或名称回车搜索']"))
+    """
+    recorded = on_created(tab)
+    deadline = time.monotonic() + 16
+    result = "tab_ready_timeout" if recorded else "tab_state_save_failed"
+    action_attempted = False
+    while recorded and time.monotonic() < deadline:
+        try:
+            target = find_preview_tab(port, advertiser_id, tab)
+        except Exception:
+            result = "tab_lookup_failed"
+            time.sleep(0.25)
+            continue
+        if target is not None:
+            try:
+                with Cdp(port, advertiser_id, target=target, connect_timeout=5) as cdp:
+                    try:
+                        ready = cdp.eval(ready_script)
+                    except RuntimeError:
+                        # Chrome may replace its execution context while the tab loads.
+                        ready = False
+                    if ready is True:
+                        try:
+                            action_attempted = True
+                            result = open_unit_preview(cdp, advertiser_id, promotion_id, tab_marker=tab["marker"])
+                        except Exception:
+                            result = "tab_action_failed"
+                        break
+                    result = "tab_ready_timeout"
+            except Exception:
+                result = "tab_connect_failed"
+        time.sleep(0.25)
+
+    if result == "opened":
+        return result, tab
+    try:
+        if action_attempted:
+            closed = close_queue_preview_tab(port, advertiser_id, tab, promotion_id)
+        else:
+            closed = close_preview_tab(port, advertiser_id, tab)
+    except Exception:
+        closed = False
+    if not closed:
+        log("预览标签页未能关闭，保留该标签的位置", advertiser_id=advertiser_id, promotion_id=promotion_id)
+    return result, None if closed else tab
+
+
+def preview_target_ids(state, port):
+    return {
+        task["tab"]["target_id"]
+        for group in ("active_preview_tabs", "blocked_preview_tabs")
+        for task in state.get(group, {}).values()
+        if task["port"] == port
+    }
+
+
+def start_queued_previews(state, port, candidates_by_advertiser):
+    eligible = sorted(
+        (wait["queued_at"], advertiser_id, promotion_id, wait)
+        for advertiser_id, candidates in candidates_by_advertiser.items()
+        for promotion_id, wait in candidates.items()
+    )
+    if not eligible or not save_state(state):
+        return
+    attempts = 0
+    for _, advertiser_id, promotion_id, wait in eligible:
+        if attempts >= PREVIEW_TABS_PER_BROWSER or STATE_SAVE_PENDING.is_set():
+            break
+        task_key = f"{advertiser_id}:{promotion_id}"
+        with STATE_WRITE_LOCK:
+            existing_targets = preview_target_ids(state, port)
+            if len(existing_targets) >= PREVIEW_TABS_PER_BROWSER or port in _preview_starting_ports:
+                break
+            primary = state.setdefault("active_previews", {})
+            extra = state.setdefault("active_preview_tabs", {})
+            if wait.get("previewed") or task_key in extra or primary.get(advertiser_id, {}).get("promotion_id") == promotion_id:
+                continue
+            backoff = state.setdefault("preview_tab_retry_at", {})
+            if time.time() < backoff.get(advertiser_id, 0):
+                continue
+            _preview_starting_ports.add(port)
+        recorded_key = None
+
+        def record_created(tab):
+            nonlocal recorded_key
+            recorded_key = f"{port}:{tab['target_id']}"
+            with STATE_WRITE_LOCK:
+                record_blocked_preview_tab(state, advertiser_id, port, tab, promotion_id)
+            return save_state(state)
+
+        attempts += 1
+        try:
+            try:
+                result, tab = open_preview_in_new_tab(
+                    port, advertiser_id, promotion_id, existing_targets=existing_targets, on_created=record_created,
+                )
+                if result == "opened" and not tab:
+                    result = "tab_action_failed"
+            except Exception as exc:
+                result, tab = "tab_action_failed", None
+                log("预览标签页操作异常", advertiser_id=advertiser_id, promotion_id=promotion_id, error=type(exc).__name__)
+                keep_recorded_tab = True
+            else:
+                keep_recorded_tab = result != "opened" and tab is not None
+            if result == "tab_capacity":
+                break
+            with STATE_WRITE_LOCK:
+                if recorded_key is not None and not keep_recorded_tab:
+                    state["blocked_preview_tabs"].pop(recorded_key, None)
+                if result == "opened":
+                    wait["previewed"] = True
+                    extra[task_key] = {
+                        "advertiser_id": advertiser_id, "promotion_id": promotion_id, "port": port,
+                        "tab": tab, "close_at": time.time() + PREVIEW_HOLD_SECONDS,
+                    }
+                    message = "二维码等待时长已到，已打开单元预览"
+                else:
+                    if tab and recorded_key is None:
+                        record_blocked_preview_tab(state, advertiser_id, port, tab, promotion_id)
+                    if result.startswith("tab_") or result == "list_filtered":
+                        backoff[advertiser_id] = time.time() + PREVIEW_TAB_BACKOFF_SECONDS
+                        message = "专用预览标签暂不可用，任务继续排队"
+                    else:
+                        if result != "busy":
+                            wait["attempts"] = wait.get("attempts", 0) + 1
+                        wait["retry_at"] = time.time() + PREVIEW_RETRY_SECONDS
+                        message = "本轮未能打开单元预览"
+            log(message, advertiser_id=advertiser_id, promotion_id=promotion_id, result=result)
+            save_state(state)
+        finally:
+            with STATE_WRITE_LOCK:
+                _preview_starting_ports.remove(port)
+
+
+def update_preview_queue_summary(state, advertiser_id, observed_units, *, complete, enabled):
+    now = time.time()
+    today = now_text()[:10]
+    active = active_preview_slots(state, advertiser_id)
+    counts = {"waiting": 0, "active": len(active), "retry": 0, "failed": 0}
+    with STATE_WRITE_LOCK:
+        for key, row in state["units"].items():
+            if row.get("advertiser_id") != advertiser_id:
+                continue
+            wait = row.get("qr_wait")
+            if not wait:
+                continue
+            if (row.get("last_seen_at") or "")[:10] != today or (complete and key not in observed_units):
+                if row.get("promotion_id") not in active:
+                    row.pop("qr_wait", None)
+                continue
+            if not enabled or wait.get("previewed"):
+                continue
+            if wait.get("attempts", 0) >= PREVIEW_MAX_ATTEMPTS:
+                counts["failed"] += 1
+            elif wait.get("retry_at", 0) > now:
+                counts["retry"] += 1
+            elif "since" in wait or "queued_at" in wait:
+                counts["waiting"] += 1
+        state.setdefault("preview_queue", {})[advertiser_id] = counts
+    log("预览队列", advertiser_id=advertiser_id, **counts)
+    return counts
+
+
+def refresh_listing_if_due(cdp, advertiser_id):
+    if not isinstance(cdp.target_id, str) or not cdp.target_id:
+        return
+    key = (cdp.port, str(advertiser_id), cdp.target_id)
+    now = time.monotonic()
+    with STATE_WRITE_LOCK:
+        previous = _listing_refresh_times.get(key)
+        if previous is not None and now - previous < LISTING_REFRESH_SECONDS:
+            return
+        _listing_refresh_times[key] = now
+    try:
+        result = refresh_unit_list(cdp, advertiser_id)
+    except Exception as exc:
+        result = type(exc).__name__
+    if result == "refreshed":
+        log("已刷新单元列表页面", advertiser_id=advertiser_id)
+    elif result != "deferred":
+        log("未能刷新单元列表页面，本轮继续查询接口", advertiser_id=advertiser_id, result=result)
+    return result
+
+
+def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=False, *, browser_jobs=None):
+    advertiser_id = str(advertiser_id)
+    preview_enabled = config.get("auto_preview_enabled") is True
+    can_queue = preview_enabled and not (once or no_close or config.get("dry_run"))
+    pre_click_wait_seconds = preview_wait_minutes(config) * 60
     page_size = int(config.get("page_size", 20))
     max_pages = int(config.get("max_pages", 120))
     total = 0
@@ -638,8 +1003,22 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
     qr_ready_count = 0
     closed_count = 0
     errors = 0
-    with Cdp(port, advertiser_id) as cdp:
+    candidates = {}
+    observed_units = set()
+    complete = False
+    with STATE_WRITE_LOCK:
+        units = state.setdefault("units", {})
+    active = active_preview_slots(state, advertiser_id)
+    with STATE_WRITE_LOCK:
+        excluded_targets = preview_target_ids(state, port)
+    with Cdp(port, advertiser_id, excluded_targets=excluded_targets) as cdp:
         for page in range(1, max_pages + 1):
+            if not once:
+                for promotion_id, slot in list(active.items()):
+                    if finish_unit_preview(cdp, slot, state, advertiser_id, disable_preview=not preview_enabled):
+                        active.pop(promotion_id)
+                if advertiser_id not in state["active_previews"]:
+                    refresh_listing_if_due(cdp, advertiser_id)
             if page == 1 or page % 10 == 0:
                 log("正在读取单元列表页", advertiser_id=advertiser_id, page=page)
             result = list_units(cdp, advertiser_id, page, page_size)
@@ -679,7 +1058,14 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
                 log("读取单元列表 ads 格式异常，本轮跳过", advertiser_id=advertiser_id, page=page, ads_type=type(ads).__name__)
                 errors += 1
                 break
+            pagination = payload.get("pagination")
+            total_pages = pagination.get("total_page") if isinstance(pagination, dict) else None
+            if type(total_pages) is not int or total_pages < 0 or (ads and total_pages == 0):
+                total_pages = None
             if not ads:
+                if total_pages is not None and page < total_pages:
+                    continue
+                complete = True
                 break
             total += len(ads)
             for ad in ads:
@@ -691,56 +1077,118 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
                 if not promotion_id:
                     continue
                 key = f"{advertiser_id}:{promotion_id}"
-                unit_state = state.setdefault("units", {}).setdefault(key, {})
-                unit_state.update({
-                    "advertiser_id": str(advertiser_id),
-                    "promotion_id": promotion_id,
-                    "auto_ad_id": summary["auto_ad_id"],
-                    "name": summary["name"],
-                    "project_name": summary["project_name"],
-                    "last_seen_at": now_text(),
-                    "last_status": summary,
-                })
-                if not is_unit_open(ad):
+                if key in observed_units:
                     continue
+                observed_units.add(key)
+                with STATE_WRITE_LOCK:
+                    unit_state = units.setdefault(key, {})
+                    seen_at = now_text()
+                    unit_state.setdefault("first_seen_at", unit_state.get("last_seen_at") or seen_at)
+                    unit_state.update({
+                        "advertiser_id": advertiser_id,
+                        "promotion_id": promotion_id,
+                        "auto_ad_id": summary["auto_ad_id"],
+                        "name": summary["name"],
+                        "project_name": summary["project_name"],
+                        "last_seen_at": seen_at,
+                        "last_status": summary,
+                    })
+                    if not is_unit_open(ad):
+                        unit_state.pop("qr_wait", None)
+                        continue
+
                 open_count += 1
                 log("发现打开状态单元", advertiser_id=advertiser_id, unit=summary)
                 auto_ad_id = summary["auto_ad_id"] or summary["ad_id"] or promotion_id
-                prev = preview_info(cdp, advertiser_id, promotion_id, auto_ad_id)
-                prev_data = preview_payload_dict(prev)
-                preview_url = prev_data.get("preview_url") or prev_data.get("qr_code_url") or ""
-                unit_state["last_preview_check_at"] = now_text()
-                unit_state["last_preview_response"] = {
-                    "ok": prev.get("ok"),
-                    "status": prev.get("status"),
-                    "code": prev_data.get("code") if isinstance(prev_data, dict) else None,
-                    "has_preview_url": bool(preview_url),
-                }
-                if not preview_url:
-                    log("二维码未生成，本轮跳过", advertiser_id=advertiser_id, promotion_id=promotion_id, auto_ad_id=auto_ad_id)
+                try:
+                    prev = preview_info(cdp, advertiser_id, promotion_id, auto_ad_id)
+                except Exception as exc:
+                    prev = {}
+                    log("二维码查询异常", advertiser_id=advertiser_id, promotion_id=promotion_id, error=type(exc).__name__)
+                result = preview_status(prev)
+                response = prev if isinstance(prev, dict) else {}
+                outer = response_data_dict(response)
+                slot = active.get(promotion_id)
+                if (
+                    result == "ready" and not once and preview_enabled and slot
+                    and finish_unit_preview(cdp, slot, state, advertiser_id, qr_ready=True)
+                ):
+                    active.pop(promotion_id)
+                    slot = None
+                holding_preview = bool(preview_enabled and slot and time.time() < slot[2]["close_at"])
+
+                with STATE_WRITE_LOCK:
+                    unit_state["last_preview_check_at"] = now_text()
+                    unit_state["last_preview_response"] = {
+                        "ok": response.get("ok"),
+                        "status": response.get("status"),
+                        "code": outer.get("code", preview_payload_dict(response).get("code")),
+                        "has_preview_url": result == "ready",
+                    }
+                    if result == "ready":
+                        unit_state["qr_ready_at"] = unit_state.get("qr_ready_at") or now_text()
+                        if not holding_preview:
+                            unit_state.pop("qr_wait", None)
+                    elif result == "error":
+                        wait = unit_state.get("qr_wait")
+                        if wait:
+                            wait.pop("since", None)
+                            wait.pop("queued_at", None)
+                    elif can_queue:
+                        now = time.time()
+                        wait = unit_state.setdefault("qr_wait", {})
+                        if not wait.get("previewed") and wait.get("adapter_revision") != PREVIEW_ADAPTER_REVISION:
+                            wait["adapter_revision"] = PREVIEW_ADAPTER_REVISION
+                            wait.pop("attempts", None)
+                            wait.pop("retry_at", None)
+                        since = wait.setdefault("since", now)
+                        due_at = since + pre_click_wait_seconds
+                        if now < due_at:
+                            wait.pop("queued_at", None)
+                        if (
+                            not slot and not wait.get("previewed")
+                            and wait.get("attempts", 0) < PREVIEW_MAX_ATTEMPTS
+                            and now >= max(due_at, wait.get("retry_at", 0))
+                        ):
+                            wait["queued_at"] = due_at
+                            candidates[promotion_id] = wait
+
+                if result == "error":
+                    errors += 1
+                    log("未能确认二维码状态", advertiser_id=advertiser_id, promotion_id=promotion_id, status=response.get("status"), code=outer.get("code"))
+                    continue
+                if result == "pending":
+                    log("二维码未生成，本轮继续等待", advertiser_id=advertiser_id, promotion_id=promotion_id, auto_ad_id=auto_ad_id)
                     continue
                 qr_ready_count += 1
-                unit_state["qr_ready_at"] = unit_state.get("qr_ready_at") or now_text()
+                if holding_preview:
+                    continue
                 if config.get("dry_run") or no_close:
                     log("测试模式：二维码已生成但不关闭", advertiser_id=advertiser_id, promotion_id=promotion_id, name=summary["name"])
+                    continue
+                if STATE_SAVE_PENDING.is_set():
                     continue
                 close_result = close_unit_open_api(config, advertiser_id, promotion_id)
                 if is_refresh_invalid(close_result):
                     write_auth_status("需要重新授权", close_result.get("message") or "关闭接口提示授权失效")
                     raise AuthRequired("巨量授权已失效，请运行 重新授权并写入.bat")
-                unit_state["last_close_attempt_at"] = now_text()
-                unit_state["last_close_result"] = close_result
+                with STATE_WRITE_LOCK:
+                    unit_state["last_close_attempt_at"] = now_text()
+                    unit_state["last_close_result"] = close_result
+                    if close_result.get("code") == 0:
+                        unit_state["closed_at"] = now_text()
                 if close_result.get("code") == 0:
                     closed_count += 1
-                    unit_state["closed_at"] = now_text()
                     log("已关闭单元开关", advertiser_id=advertiser_id, promotion_id=promotion_id, name=summary["name"], result=close_result.get("data"))
                 else:
                     errors += 1
                     log("关闭单元失败", advertiser_id=advertiser_id, promotion_id=promotion_id, code=close_result.get("code"), api_message=close_result.get("message"), http_status=close_result.get("http_status"), result=close_result)
                 save_state(state)
-            if len(ads) < page_size:
+            last_page = page >= total_pages if total_pages is not None else len(ads) < page_size
+            if last_page:
+                complete = True
                 break
-    return {
+    result = {
         "advertiser_id": str(advertiser_id),
         "rows_seen": total,
         "open_count": open_count,
@@ -748,19 +1196,35 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
         "closed_count": closed_count,
         "errors": errors,
     }
+    if browser_jobs is None:
+        if candidates:
+            start_queued_previews(state, port, {advertiser_id: candidates})
+        result["preview_queue"] = update_preview_queue_summary(
+            state, advertiser_id, observed_units, complete=complete, enabled=preview_enabled,
+        )
+    else:
+        browser_jobs[advertiser_id] = (candidates, observed_units, complete, result)
+    return result
 
 
 def run_cycle_sequential(config, state, accounts, once=False, no_close=False):
     summaries = []
+    preview_enabled = config.get("auto_preview_enabled") is True
     for account in accounts:
         acct_config = account_config(config, account)
         advertisers = account["advertiser_ids"]
         try:
             port = ensure_chrome(acct_config, advertisers[0])
+            if not once:
+                retry_blocked_preview_tabs(state, port)
             log("开始检测主账户", main_account=account["name"], main_account_id=account["id"], port=port, advertisers=advertisers)
+            browser_jobs = {}
             for advertiser_id in advertisers:
                 try:
-                    item = scan_advertiser(acct_config, state, port, str(advertiser_id), once=once, no_close=no_close)
+                    item = scan_advertiser(
+                        acct_config, state, port, str(advertiser_id), once=once, no_close=no_close,
+                        browser_jobs=browser_jobs,
+                    )
                     item["main_account"] = account["name"]
                     item["main_account_id"] = account["id"]
                     summaries.append(item)
@@ -768,17 +1232,92 @@ def run_cycle_sequential(config, state, accounts, once=False, no_close=False):
                     log("检测账号失败", main_account=account["name"], main_account_id=account["id"], advertiser_id=str(advertiser_id), error=str(exc), traceback=traceback.format_exc())
                     summaries.append({"main_account": account["name"], "main_account_id": account["id"], "advertiser_id": str(advertiser_id), "errors": 1, "error": str(exc)})
                 save_state(state)
+            if preview_enabled:
+                start_queued_previews(state, port, {advertiser_id: job[0] for advertiser_id, job in browser_jobs.items()})
+            for advertiser_id, (_, observed_units, complete, item) in browser_jobs.items():
+                item["preview_queue"] = update_preview_queue_summary(
+                    state, advertiser_id, observed_units, complete=complete, enabled=preview_enabled,
+                )
         except Exception as exc:
             log("主账户浏览器启动或检测失败", main_account=account["name"], main_account_id=account["id"], error=str(exc), traceback=traceback.format_exc())
             summaries.append({"main_account": account["name"], "main_account_id": account["id"], "advertiser_id": "", "errors": 1, "error": str(exc)})
             save_state(state)
-    state["last_cycle"] = {"time": now_text(), "summary": summaries}
+    with STATE_WRITE_LOCK:
+        state["last_cycle"] = {"time": now_text(), "summary": summaries}
     save_state(state)
     log("本轮检测完成", summary=summaries)
     return summaries
 
 
+def reconcile_preview_accounts(state, accounts):
+    ports = {
+        str(advertiser_id): account["chrome_debug_port"]
+        for account in accounts for advertiser_id in account["advertiser_ids"]
+    }
+    primary = state.setdefault("active_previews", {})
+    extra = state.setdefault("active_preview_tabs", {})
+    summaries = state.setdefault("preview_queue", {})
+    changed = False
+    with STATE_WRITE_LOCK:
+        for key in list(_listing_refresh_times):
+            port, advertiser_id, _ = key
+            if ports.get(advertiser_id) != port:
+                del _listing_refresh_times[key]
+    for records in (primary, summaries, state.get("preview_tab_retry_at", {})):
+        for advertiser_id in records.keys() - ports.keys():
+            del records[advertiser_id]
+            changed = True
+    for key, task in list(extra.items()):
+        advertiser_id = task["advertiser_id"]
+        if ports.get(advertiser_id) == task["port"]:
+            continue
+        try:
+            closed = close_queue_preview_tab(task["port"], advertiser_id, task["tab"], task["promotion_id"])
+        except Exception:
+            closed = False
+        del extra[key]
+        changed = True
+        if not closed:
+            record_blocked_preview_tab(state, advertiser_id, task["port"], task["tab"], task["promotion_id"])
+            log("账户变更后无法关闭已脱离队列的标签页",
+                advertiser_id=advertiser_id, promotion_id=task["promotion_id"])
+    if changed:
+        save_state(state)
+    retry_blocked_preview_tabs(state)
+
+
+def retry_blocked_preview_tabs(state, port=None):
+    now = time.time()
+    with STATE_WRITE_LOCK:
+        blocked = state.get("blocked_preview_tabs", {})
+        tasks = list(blocked.items())
+    changed = False
+    for key, task in tasks:
+        advertiser_id = task["advertiser_id"]
+        if port is not None and task["port"] != port:
+            continue
+        checked = task.get("close_revision") == PREVIEW_TAB_CLOSE_REVISION
+        if now < task["retry_at"] and checked:
+            continue
+        try:
+            closed = close_queue_preview_tab(task["port"], advertiser_id, task["tab"], task.get("promotion_id"))
+        except Exception:
+            # Chrome may be down before ensure_chrome; try again when its port is ready.
+            continue
+        with STATE_WRITE_LOCK:
+            if closed:
+                blocked.pop(key, None)
+            else:
+                task["retry_at"] = now + PREVIEW_RETRY_SECONDS
+                task["close_revision"] = PREVIEW_TAB_CLOSE_REVISION
+        changed = True
+    if changed:
+        save_state(state)
+
+
 def run_cycle(config, state, accounts, once=False, no_close=False):
+    if not once:
+        reconcile_preview_accounts(state, accounts)
     workers = max(1, int(config.get("parallel_browser_count", 3)))
     log("parallel advertiser scan", workers=workers, account_count=len(accounts), one_browser_per_advertiser=bool(config.get("one_browser_per_advertiser")))
     summaries = []
@@ -790,7 +1329,8 @@ def run_cycle(config, state, accounts, once=False, no_close=False):
             except Exception as exc:
                 log("parallel advertiser worker failed", error=str(exc))
                 summaries.append({"error": str(exc)})
-    state["last_cycle"] = {"time": now_text(), "summary": summaries}
+    with STATE_WRITE_LOCK:
+        state["last_cycle"] = {"time": now_text(), "summary": summaries}
     save_state(state)
     log("parallel advertiser scan complete", summary=summaries)
     return summaries
@@ -798,14 +1338,39 @@ def run_cycle(config, state, accounts, once=False, no_close=False):
 
 def prepare_accounts(config):
     accounts = normalize_main_accounts(config)
+    if not accounts:
+        raise RuntimeError("config.json 里没有启用的主账户或 advertiser_ids 为空")
+
+    all_advertisers = set()
+    conflicting_advertisers = set()
+    for account in accounts:
+        advertisers = set(account["advertiser_ids"])
+        conflicting_advertisers.update(all_advertisers & advertisers)
+        all_advertisers.update(advertisers)
+    if conflicting_advertisers:
+        log("同一个投放账户出现在多个主账户下，已跳过这些投放账户",
+            advertiser_ids=sorted(conflicting_advertisers))
+        if not all_advertisers - conflicting_advertisers:
+            raise RuntimeError("没有可监控的投放账户，请检查多个主账户之间重复配置的投放账户 ID")
+
     try:
         from main_accounts import split_accounts_for_parallel_browsers
+        # Keep the original positions used by the Chrome login launcher when allocating ports.
         accounts = split_accounts_for_parallel_browsers(config, accounts)
     except Exception as exc:
         log("parallel browser account split failed", error=str(exc))
-    if not accounts:
-        raise RuntimeError("No enabled main account or advertiser ID was found in config.json")
-    return accounts
+
+    prepared = []
+    assigned = set(conflicting_advertisers)
+    for account in accounts:
+        unique_advertisers = []
+        for advertiser_id in account["advertiser_ids"]:
+            if advertiser_id not in assigned:
+                assigned.add(advertiser_id)
+                unique_advertisers.append(advertiser_id)
+        if unique_advertisers:
+            prepared.append({**account, "advertiser_ids": unique_advertisers})
+    return prepared
 
 
 def account_signature(accounts):
@@ -840,21 +1405,23 @@ def main():
     args = parser.parse_args()
 
     config = load_config()
-    accounts = normalize_main_accounts(config)
-    try:
-        from main_accounts import split_accounts_for_parallel_browsers
-        accounts = split_accounts_for_parallel_browsers(config, accounts)
-    except Exception as exc:
-        log("parallel browser account split failed", error=str(exc))
-    if not accounts:
-        raise RuntimeError("config.json 里没有启用的主账户或 advertiser_ids 为空")
+    accounts = prepare_accounts(config)
 
     acquire_lock()
     try:
-        state = load_state()
         interval = int(config.get("check_interval_seconds", 40))
+        while True:
+            try:
+                state = load_state()
+                break
+            except OSError as error:
+                with suppress(OSError):
+                    log("暂时无法读取监控状态，等待下轮重试", code=getattr(error, "winerror", None) or error.errno)
+                if args.once:
+                    return 2
+                time.sleep(max(1, interval))
         write_auth_status("正常", "监控已启动")
-        log("监控启动", root=str(ROOT), main_accounts=[{"id": a["id"], "name": a["name"], "advertisers": a["advertiser_ids"], "port": a["chrome_debug_port"]} for a in accounts], interval_seconds=interval, dry_run=bool(config.get("dry_run")), no_close=args.no_close)
+        log("监控启动", root=str(ROOT), main_accounts=[{"id": a["id"], "name": a["name"], "advertisers": a["advertiser_ids"], "port": a["chrome_debug_port"]} for a in accounts], interval_seconds=interval, dry_run=bool(config.get("dry_run")), no_close=args.no_close, auto_preview_enabled=config.get("auto_preview_enabled") is True, auto_preview_wait_minutes=preview_wait_minutes(config))
         while True:
             try:
                 # Authorization import can update advertiser IDs while the monitor is running.
@@ -865,6 +1432,12 @@ def main():
                         "account configuration reloaded",
                         main_accounts=[{"id": a["id"], "advertisers": a["advertiser_ids"], "port": a["chrome_debug_port"]} for a in latest_accounts],
                     )
+                preview_enabled = latest_config.get("auto_preview_enabled") is True
+                if preview_enabled != (config.get("auto_preview_enabled") is True):
+                    log("自动点击预览设置已生效", enabled=preview_enabled)
+                wait_minutes = preview_wait_minutes(latest_config)
+                if wait_minutes != preview_wait_minutes(config):
+                    log("自动预览等待时长设置已生效", minutes=wait_minutes)
                 config = latest_config
                 accounts = latest_accounts
                 interval = int(config.get("check_interval_seconds", 40))
@@ -881,7 +1454,7 @@ def main():
                 sleep_with_heartbeat(interval, "等待下轮授权重试")
                 continue
             if args.once:
-                if any(int(item.get("errors") or 0) > 0 for item in summaries):
+                if STATE_SAVE_PENDING.is_set() or any(int(item.get("errors") or 0) > 0 for item in summaries):
                     return 2
                 break
             log("等待下轮检测", seconds=interval)

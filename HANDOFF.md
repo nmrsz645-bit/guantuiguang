@@ -1,12 +1,12 @@
 # 自动关推广：维护与跨电脑交接
 
-当前功能版本 **1.3.0**。代码仓库 `https://github.com/nmrsz645-bit/guantuiguang.git`，正式开发分支 main；提交/Release 状态以远端实时结果为准。发布命令与对象合同只维护在 [docs/RELEASE-GUIDE.md](docs/RELEASE-GUIDE.md)，用户使用见 [README](README.md)，不可误动数据规则见 [AGENTS](AGENTS.md)。
+**1.3.15** 可设置点击预览前等待的分钟数，默认 5，并在首页通过「更多工具」提供刷新状态及授权等操作。代码仓库 `https://github.com/nmrsz645-bit/guantuiguang.git`，正式开发分支 main。上传、网站上架和客户端更新步骤见 [发布指南](docs/RELEASE-GUIDE.md)，其中的 1.3.0 是已发布示例。用户操作和本机数据规则见 [README](README.md)、[AGENTS](AGENTS.md)。
 
 2026-11-19 已完成网站上架和产品更新清单发布，包来自 `16a3bb6ef1fc70ffb17150f13c5d4f11c4465f8f`，38 项离线测试与真实 EXE 隔离升级/回退通过；详见 [本次验收](docs/validation/2026-11-19-v1.3.0.md)。GitHub Release 暂无二进制附件（上传网络超时），正式下载走已回下载验哈希的国内包。
 
 ## 另一台 Codex 先做什么
 
-1. 取得完整 main 源码；已有目录先检查 `git status --short`、暂存区、分支、HEAD 和远端，不覆盖原件。
+1. 取得完整 main 源码；已有目录先检查 `git status --short`、暂存区、分支、HEAD 和远端，不覆盖原件。未进入远端 main 的本地候选改动需要原机另行交接。
 2. 阅读本文件、README、发布指南和 AGENTS。不要凭旧电脑的绝对路径寻找源码或凭据。
 3. 创建本机 `.venv`，装 requirements 和 requirements-build，执行离线单元测试/编译；新机器必须自己验证。
 4. 开发使用 `tools/local_oceanengine_app.py`；打包使用 `tools/build_desktop_release.py`。普通用户从完整包根 Start-App.cmd 启动。
@@ -19,7 +19,9 @@
 | 文件 | 修改入口 |
 | --- | --- |
 | tools/local_oceanengine_app.py | 源码管理窗口与 BAT 入口；源码数据根为自动关推广目录。 |
-| tools/desktop_oceanengine_app.py | 无控制台 EXE、后台服务；1.3.0 的 EXE 位于 app，数据在安装根 data。 |
+| tools/desktop_oceanengine_app.py | 无控制台 EXE、后台服务；EXE 位于 app，数据在安装根 data。 |
+| tools/account_balance.py | 读取已配置的投放账户，使用对应账户的授权查询余额。 |
+| tools/account_balance_ui.py | 桌面 EXE 和源码 GUI 共用的账户余额表、自动查询和手动刷新。 |
 | 自动关推广/monitor_oceanengine_units.py | 巨量读取/二维码/关闭规则、状态、日志、授权失败处理。 |
 | 自动关推广/main_accounts.py、import_account_texts.py | 主账户规范化、浏览器分配、文本账户/授权导入。 |
 | tools/account_config_ui.py、config_validation.py | 配置界面及账户/端口/投放 ID 校验。 |
@@ -29,6 +31,23 @@
 | tools/verify_release.py | 离线核对精确安全文件集合、配置模板、ZIP/内部哈希和两种清单一致性。 |
 | tools/publish_oss_release.py | 分阶段上传本产品不可变包和 JSON/JS，公网回下载核验；不改 ACL/其他产品。 |
 | tests/test_update_client.py | 稍后/断网/坏哈希/错产品版本/恶意 ZIP/锁/失败回退/数据保留。 |
+
+## v1.3.3 账户余额
+
+「账户配置」中的「余额查询平台」按主账户保存，适用于该主账户下的投放账户 ID。选择与本机 App ID 所属业务线一致的巨量营销或巨量千川。旧配置缺少此项时按巨量千川处理，巨量营销账户需要明确选择巨量营销。
+
+主窗口打开后立即查询，每轮结束约 30 秒后安排下一轮。账户查询约间隔 1 秒，查询中和平台限流暂停期间禁用手动刷新。监控停止时仍可查余额，关闭主窗口会停止安排后续查询。启用的账户使用各自的本机授权，禁用账户列出并跳过。
+
+余额表显示所属主账户、可用余额、总余额和状态。查询时间对应当前显示的金额。刷新失败时，保留已有金额和时间并标记「上次余额」。未授权或没有可显示结果时，金额显示 `—`。遇到 HTTP `429` 或业务码 `40100`、`40110` 时暂停查询，按 `Retry-After` 指定的等待时间恢复，其缺失或不可用时默认等待 60 秒。平台当前账户权限、实际返回与限流行为仍待真实账户验收。[官方频控说明](https://open.oceanengine.com/docs/1699633682588749) · [平台返回码](https://open.oceanengine.com/docs/1699633774328846)
+
+两种余额查询都使用 `Access-Token` 请求头，并传入具体的投放账户 `advertiser_id`。工作台授权覆盖的投放账户要使用各自的投放账户 ID。
+
+| 平台 | 查询接口 | 可用余额 / 总余额 | 单位 | 权限 |
+| --- | --- | --- | --- | --- |
+| 巨量营销 | `GET https://ad.oceanengine.com/open_api/2/advertiser/fund/get/` | `data.valid_balance` / `data.balance` | 元 | 账号服务 → 资金和流水管理 → 查询资金与流水（130）。[接口](https://open.oceanengine.com/labels/7/docs/1696710526192652) · [权限](https://open.oceanengine.com/docs/1699352157034496) |
+| 巨量千川 | `GET https://api.oceanengine.com/open_api/v1.0/qianchuan/account/balance/get/` | `data.account_valid` / `data.account_total` | 千分之一分，除以 `100000` 得到元 | 资金与流水查询 → 账户钱包 → 查询账户钱包（25101000）。[接口](https://open.oceanengine.com/docs/1783322092364800) · [权限](https://open.oceanengine.com/docs/1699625068225550) |
+
+官方返回码 `40105` 表示 Access Token 无效。先检查该账户的余额查询平台、投放账户 ID 和应用权限。仍返回 `40105` 时，从同一应用的授权 URL 重新授权，选齐仍需保留的账户，并在本机用「写入授权码」获取和保存新凭证。重新授权会覆盖上次授权，旧凭证立即失效。[授权与凭证更新说明](https://open.oceanengine.com/docs/1697468248190020)
 
 ## 版本与安装合同
 
@@ -46,7 +65,7 @@
 .\.venv\Scripts\python.exe tools\build_desktop_release.py
 ```
 
-构建输出：release/自动关推广-v1.3.0、guantuiguang-1.3.0-windows-x64.zip、guantuiguang-1.3.0-latest.json/.js。不得在用户安装目录打包。目录/ZIP 已存在时构建拒绝覆盖；保留旧产物，在全新副本构建。
+v1.3.3 候选输出为 `release/自动关推广-v1.3.3`、`release/guantuiguang-1.3.3-windows-x64.zip` 和 `release/guantuiguang-1.3.3-latest.json/.js`。不得在用户安装目录打包。目录或 ZIP 已存在时构建拒绝覆盖，保留旧产物并使用全新输出目录或副本。
 
 ## 发布和网站
 
@@ -64,6 +83,6 @@ CLI OAuth 临时凭据由操作者在官方 CLI 配置；脚本只读本机选�
 
 已有历史基线：2026-10-31 v1.2.1 的 18 项离线测试、GUI 子系统构建与无配置自检；2026-11-01 之后曾仅修订文档。1.3.0 新增更新模块后的测试和真实 EXE 隔离升级应单独记录在发布验收文件，不引用旧结果代替。
 
-仍未验收：真实巨量登录、授权、接口读取、实际关闭推广；账户余额功能未实现。无 Python 的另一台完整 Windows 客户机安装、代码签名、企业安全策略、真实业务网络异常仍待单独验证。配置自检不验证 Token 是否实际可用。更新日志为根 logs/Update-App.log；业务日志在 data/rizhi；避免把账号/Token 随日志公开。
+仍待实际账户验收的项目包括巨量登录、授权、账户余额、其他业务接口读取和实际关闭推广。无 Python 的另一台完整 Windows 客户机安装、代码签名、企业安全策略、真实业务网络异常仍待单独验证。配置自检不验证 Token 是否实际可用。更新日志位于根 `logs/Update-App.log`，业务日志位于 `data/rizhi`。分享日志前应去除账号与 Token。
 
 本地测试/失败下载和旧备份保留会占用磁盘，不能默认删除它们。根更新器/启动器本身若需改版须手工替换完整包；app.previous 恢复只针对程序，不代表业务状态可跨版回退。

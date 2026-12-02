@@ -123,7 +123,12 @@ def main():
     app.mkdir()
     shutil.copy2(executable, app / executable.name)
     source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    (app / "version.json").write_text(json.dumps({"productId": PRODUCT, "version": version, "layout": "app-v1", "runtime_data": "data", "sourceCommit": source_commit}), encoding="utf-8")
+    source_dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT).strip())
+    version_info = {
+        "productId": PRODUCT, "version": version, "layout": "app-v1", "runtime_data": "data",
+        "sourceCommit": source_commit, "sourceDirty": source_dirty,
+    }
+    (app / "version.json").write_text(json.dumps(version_info), encoding="utf-8")
     shutil.copy2(DIST_DIR / "Update-Guantuiguang.exe", target / "Update-Guantuiguang.exe")
     shutil.copy2(ROOT / "Start-App.cmd", target / "Start-App.cmd")
     shutil.copy2(ROOT / "config.example.json", target / "config.example.json")
@@ -133,7 +138,10 @@ def main():
     write_sha256_sums(target)
     create_release_archive(target, archive)
     sha = sha256_file(archive)
-    manifest = {"productId": PRODUCT, "version": version, "url": package_url(version), "sha256": sha, "notes": "新增网站下载和启动前用户选择更新；保留本机账户数据，失败继续旧版。"}
+    manifest = {
+        "productId": PRODUCT, "version": version, "url": package_url(version), "sha256": sha,
+        "notes": "可设置点击预览前等待的分钟数。常用功能保留在首页，五项操作移入「更多工具」。",
+    }
     (RELEASES_DIR / f"{PRODUCT}-{version}-latest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     site = {"productId": PRODUCT, "version": version, "sha256": sha, "fullPackageUrl": package_url(version)}
     (RELEASES_DIR / f"{PRODUCT}-{version}-latest.js").write_text("window.GUANTUIGUANG_LATEST = " + json.dumps(site, ensure_ascii=False) + ";\n", encoding="utf-8")

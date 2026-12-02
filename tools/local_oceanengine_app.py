@@ -8,9 +8,11 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
-from account_config_ui import load_config_for_edit, open_account_config, save_config as save_config_for_edit
+from account_balance_ui import BalancePanel
+from account_config_ui import auto_preview_controls, load_config_for_edit, open_account_config
+from account_config_ui import save_config as save_config_for_edit
 
 
 def zh(text):
@@ -67,6 +69,13 @@ def save_config(config):
     tmp = CONFIG_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(CONFIG_FILE)
+
+
+def load_account_module(name):
+    path = str(AD_DIR)
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    return importlib.import_module(name)
 
 
 def is_pid_running(pid):
@@ -196,8 +205,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title(zh(r"\u81ea\u52a8\u5173\u63a8\u5e7f\u672c\u5730\u7a0b\u5e8f"))
-        root.geometry("940x650")
-        root.minsize(820, 560)
+        root.geometry("980x700")
+        root.minsize(840, 620)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         title = tk.Label(
@@ -207,44 +216,59 @@ class App:
         )
         title.pack(anchor="w", padx=14, pady=(12, 4))
 
-        self.status = tk.Label(root, text=f"{zh(r'\u76ee\u5f55')}: {ROOT}", anchor="w")
-        self.status.pack(fill="x", padx=14)
+        self.balances = BalancePanel(
+            root, AD_DIR, lambda config: load_account_module("main_accounts").normalize_main_accounts(config),
+        )
+        self.balances.pack(fill="both", expand=True, padx=12)
 
-        frame = tk.Frame(root)
-        frame.pack(fill="x", padx=12, pady=10)
+        frame = ttk.Frame(root)
+        frame.pack(fill="x", padx=8, pady=6)
 
         buttons = [
             (zh(r"\u8d26\u6237\u914d\u7f6e"), self.configure_accounts),
             (zh(r"\u9996\u6b21\u5b89\u88c5"), lambda: self.open_bat(zh(r"\u9996\u6b21\u5b89\u88c5.bat"))),
             (zh(r"\u4e00\u952e\u81ea\u68c0"), self.self_check),
             (zh(r"\u6253\u5f00\u5de8\u91cf\u767b\u5f55"), lambda: self.open_bat(zh(r"\u6253\u5f00\u5de8\u91cf\u767b\u5f55.bat"))),
-            (zh(r"\u5199\u5165\u6388\u6743\u7801"), lambda: self.open_bat(zh(r"\u5199\u5165\u5de8\u91cf\u6388\u6743\u7801.bat"))),
-            (zh(r"\u5bfc\u5165\u8d26\u53f7\u6388\u6743"), lambda: self.open_bat(zh(r"\u81ea\u52a8\u5bfc\u5165\u5de8\u91cf\u8d26\u53f7\u6388\u6743.bat"))),
             (zh(r"\u542f\u52a8\u76d1\u63a7"), lambda: self.open_bat(zh(r"\u542f\u52a8\u76d1\u63a7.bat"))),
             (zh(r"\u505c\u6b62\u76d1\u63a7"), self.stop_monitor),
-            (zh(r"\u5237\u65b0\u72b6\u6001"), self.refresh_status),
             (zh(r"\u6253\u5f00\u65e5\u5fd7"), lambda: self.open_bat(zh(r"\u6253\u5f00\u65e5\u5fd7\u6587\u4ef6\u5939.bat"))),
-            (zh(r"\u65e7\u6587\u672c\u6863\uff08\u517c\u5bb9\uff09"), self.open_account_folder),
         ]
 
         for index, (text, command) in enumerate(buttons):
-            btn = tk.Button(frame, text=text, width=14, height=2, command=command)
-            btn.grid(row=index // 5, column=index % 5, padx=4, pady=4, sticky="ew")
+            btn = ttk.Button(frame, text=text, command=command)
+            btn.grid(row=index // 5, column=index % 5, padx=4, pady=3, sticky="ew")
+        more_tools = ttk.Menubutton(frame, text="更多工具")
+        menu = tk.Menu(more_tools, tearoff=False)
+        for label, command in (
+            ("刷新状态", self.refresh_status),
+            ("写入授权码", lambda: self.open_bat(zh(r"\u5199\u5165\u5de8\u91cf\u6388\u6743\u7801.bat"))),
+            ("导入账户授权", lambda: self.open_bat(zh(r"\u81ea\u52a8\u5bfc\u5165\u5de8\u91cf\u8d26\u53f7\u6388\u6743.bat"))),
+            ("账户接口信息", self.open_account_folder),
+        ):
+            menu.add_command(label=label, command=command)
+        more_tools.configure(menu=menu)
+        more_tools.grid(row=len(buttons) // 5, column=len(buttons) % 5, padx=4, pady=3, sticky="ew")
         for i in range(5):
             frame.grid_columnconfigure(i, weight=1)
 
         setting = tk.Frame(root)
         setting.pack(fill="x", padx=12, pady=(0, 8))
         tk.Label(setting, text=zh(r"\u540c\u65f6\u68c0\u6d4b\u8d26\u6237\u6570")).pack(side="left")
-        current = max(1, int(load_config().get("parallel_browser_count", 3)))
+        config = load_config()
+        current = max(1, int(config.get("parallel_browser_count", 3)))
         self.parallel_count = tk.Spinbox(setting, from_=1, to=10, width=5)
         self.parallel_count.delete(0, "end")
         self.parallel_count.insert(0, str(current))
         self.parallel_count.pack(side="left", padx=8)
         tk.Button(setting, text=zh(r"\u4fdd\u5b58\u8bbe\u7f6e"), command=self.save_parallel_count).pack(side="left")
+        self.auto_preview_enabled, preview_controls = auto_preview_controls(
+            setting, CONFIG_FILE, config, load_account_module("preview_settings"),
+            lambda message: self.write(f"\n{message}\n"),
+        )
+        preview_controls.pack(side="left", padx=(12, 0))
 
-        self.output = tk.Text(root, wrap="word", font=("Consolas", 10))
-        self.output.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.output = tk.Text(root, wrap="word", font=("Consolas", 10), height=8)
+        self.output.pack(fill="x", padx=12, pady=(0, 12))
 
         self.write(zh(r"\u8bf4\u660e\uff1a\u8fd9\u4e2a\u7a97\u53e3\u53ea\u8d1f\u8d23\u6253\u5f00\u672c\u5730\u529f\u80fd\u548c\u67e5\u770b\u72b6\u6001\u3002\u5173\u95ed\u7a97\u53e3\u65f6\u4f1a\u505c\u6389\u76d1\u63a7\u548c\u4e13\u7528 Chrome\u3002\n"))
         self.refresh_status()
@@ -273,12 +297,6 @@ class App:
         self.write(f"\n{zh(r'\u5df2\u6253\u5f00\u8d26\u53f7\u63a5\u53e3\u4fe1\u606f\u6587\u4ef6\u5939')}: {folder}\n")
 
     def configure_accounts(self):
-        def module_loader(name):
-            path = str(AD_DIR)
-            if path not in sys.path:
-                sys.path.insert(0, path)
-            return importlib.import_module(name)
-
         def after_save():
             config, _ = load_config_for_edit(CONFIG_FILE)
             count = max(1, int(config.get("parallel_browser_count", 3)))
@@ -287,7 +305,7 @@ class App:
             self.write("\n" + zh(r"\u8d26\u6237\u914d\u7f6e\u5df2\u4fdd\u5b58\u3002\u505c\u6b62\u5e76\u91cd\u65b0\u542f\u52a8\u76d1\u63a7\u540e\u751f\u6548\u3002") + "\n")
             self.refresh_status()
 
-        open_account_config(self.root, CONFIG_FILE, module_loader, after_save)
+        open_account_config(self.root, CONFIG_FILE, load_account_module, after_save)
 
     def save_parallel_count(self):
         try:
@@ -318,6 +336,7 @@ class App:
         self.run_python_script_async("check_oceanengine_only.py")
 
     def refresh_status(self):
+        self.balances.reload_accounts()
         self.run_python_script_async("status_oceanengine_only.py")
 
     def auto_refresh(self):

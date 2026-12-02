@@ -1,8 +1,8 @@
 # 自动关推广：接手、构建、上架与用户选择更新
 
-适用版本 1.3.0。源码 main、GitHub Release、OSS 不可变包、客户端清单和下载站分别核验；Git push 不等于客户端更新。真实推广监控不是发布测试的一部分。
+适用于支持启动前检查更新的 v1.3.0 及之后版本。本文命令以 v1.3.0 为例，发布时应填写实际版本。分别核验源码、GitHub Release、OSS 不可变包、客户端清单和下载站。发布测试使用隔离数据。
 
-当前发布的完整包大小、SHA、源码/网站提交和已执行/未执行检查见 [2026-11-19 验收](validation/2026-11-19-v1.3.0.md)。GitHub Release 的本次二进制附件上传网络超时，网页只标注发布说明与校验；不能假定备用附件已存在。
+v1.3.0 历史发布的包大小、SHA、源码和网站提交见 [2026-11-19 验收](validation/2026-11-19-v1.3.0.md)。该版本的 GitHub 二进制附件上传超时，下载站提供发布说明与校验入口。
 
 ## 1. 新 Windows 电脑接手
 
@@ -45,7 +45,7 @@ git push origin HEAD:main
 <a id="build"></a>
 ## 3. 版本、完整包与离线验证
 
-真实版本位置是 tools/desktop_oceanengine_app.py 的 APP_VERSION。新功能版本为 1.3.0；每次正式改版先同步版本和用户说明，同版本不同字节不能覆盖旧包。构建脚本自动生成 app/version.json 与两种清单，无需手填版本或哈希。
+版本位置是 tools/desktop_oceanengine_app.py 的 APP_VERSION。每次正式改版先同步版本和用户说明，已发布版本的包保持原样。构建脚本自动生成 app/version.json 与两种清单，无需手填版本或哈希。
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v

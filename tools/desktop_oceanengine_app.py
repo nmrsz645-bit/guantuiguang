@@ -17,13 +17,15 @@ import tkinter as tk
 import traceback
 from datetime import datetime
 from pathlib import Path
-from tkinter import messagebox, simpledialog
-from account_config_ui import load_config_for_edit, open_account_config, save_config as save_config_for_edit
+from tkinter import messagebox, simpledialog, ttk
+from account_balance_ui import BalancePanel
+from account_config_ui import auto_preview_controls, load_config_for_edit, open_account_config
+from account_config_ui import save_config as save_config_for_edit
 from config_validation import enabled_main_accounts, validate_monitor_config
 
 
 CREATE_NO_WINDOW = 0x08000000
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.15"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 EXE_DIR = Path(sys.executable).resolve().parent
 APP_DIR = (EXE_DIR.parent if EXE_DIR.name.lower() == "app" else EXE_DIR) if IS_FROZEN else Path(__file__).resolve().parents[1]
@@ -39,6 +41,9 @@ CONFIG_FILE = DATA_DIR / "config.json"
 LOG_DIR = DATA_DIR / "rizhi"
 STATE_DIR = DATA_DIR / "data"
 SUPERVISOR_LOCK = STATE_DIR / "desktop-supervisor.lock"
+MONITOR_LOCK = STATE_DIR / "monitor.lock"
+MONITOR_START_TIMEOUT_SECONDS = 15
+MONITOR_START_POLL_MS = 500
 STOP_FLAG = STATE_DIR / "desktop-stop.flag"
 
 
@@ -85,6 +90,7 @@ def pid_running(pid):
     result = subprocess.run(
         ["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
         capture_output=True,
+        creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
         text=True,
         encoding="gbk",
         errors="ignore",
@@ -161,7 +167,8 @@ def supervisor_service():
     old = read_json(SUPERVISOR_LOCK)
     if old.get("pid") and pid_running(old.get("pid")):
         return 0
-    STOP_FLAG.unlink(missing_ok=True)
+    # The launcher clears the old stop flag before spawning this process.
+    # A new stop request during startup needs to reach the supervisor.
     proc = None
     try:
         while not STOP_FLAG.exists():
@@ -248,47 +255,115 @@ def tail_log(lines=16):
     return "\n".join(path.read_text(encoding="utf-8-sig", errors="replace").splitlines()[-lines:])
 
 
+def monitor_process_status():
+    lock = read_json(SUPERVISOR_LOCK)
+    if not isinstance(lock, dict) or not pid_running(lock.get("pid")):
+        return {}, "未运行"
+    worker = read_json(MONITOR_LOCK)
+    ready = (
+        isinstance(worker, dict) and pid_running(worker.get("pid"))
+        and pid_running(lock.get("monitor_pid"))
+    )
+    return lock, "后台进程运行中" if ready else "等待监控进程"
+
+
+def preview_queue_summary(running):
+    state = read_json(STATE_DIR / "unit_state.json")
+    queue = state.get("preview_queue") if isinstance(state, dict) else None
+    if not isinstance(queue, dict) or not queue:
+        return "预览队列  暂无记录"
+
+    counts = {"waiting": 0, "active": 0, "retry": 0, "failed": 0}
+    for account in queue.values():
+        if not isinstance(account, dict):
+            continue
+        for key in counts:
+            count = account.get(key)
+            if type(count) is int and count >= 0:
+                counts[key] += count
+
+    title = "预览队列" if running else "预览队列（上次）"
+    return (
+        f"{title}  等待 {counts['waiting']}  ·  预览中 {counts['active']}"
+        f"  ·  重试 {counts['retry']}  ·  失败 {counts['failed']}"
+    )
+
+
 class DesktopApp:
-    def __init__(self, root):
+    def __init__(self, root, *, auto_balance_refresh=True):
         self.root = root
+        self.monitor_start_deadline = None
+        self.monitor_start_job = None
         root.title(f"自动关推广 v{APP_VERSION}")
-        root.geometry("920x650")
-        root.minsize(760, 520)
+        root.geometry("980x690")
+        root.minsize(840, 590)
         root.protocol("WM_DELETE_WINDOW", self.close)
-        tk.Label(root, text=f"自动关推广 v{APP_VERSION}", font=("Microsoft YaHei UI", 18, "bold")).pack(anchor="w", padx=18, pady=(16, 2))
-        self.hint = tk.Label(root, text=f"数据目录：{DATA_DIR}", anchor="w")
-        self.hint.pack(fill="x", padx=18, pady=(0, 10))
-        controls = tk.Frame(root)
-        controls.pack(fill="x", padx=14)
+        header = ttk.Frame(root)
+        header.pack(fill="x", padx=18, pady=(14, 8))
+        ttk.Label(header, text=f"自动关推广 v{APP_VERSION}", font=("Microsoft YaHei UI", 18, "bold")).pack(side="left")
+        self.monitor_status = ttk.Label(header, justify="right")
+        self.monitor_status.pack(side="right")
+        self.balances = BalancePanel(
+            root, DATA_DIR, lambda config: import_module("main_accounts").normalize_main_accounts(config),
+            auto_refresh=auto_balance_refresh,
+        )
+        self.balances.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        controls = ttk.Frame(root)
+        controls.pack(fill="x", padx=10)
         actions = [
             ("账户配置", self.configure_accounts),
-            ("启动监控", self.start), ("停止监控", self.stop), ("刷新状态", self.refresh),
-            ("打开巨量登录", self.login), ("导入账户授权", self.import_accounts), ("仅导入账号", self.import_accounts_only),
-            ("写入授权码", self.authorize), ("一键自检", self.check), ("打开日志", self.open_logs),
-            ("账户接口信息", self.open_accounts),
+            ("启动监控", self.start), ("停止监控", self.stop), ("打开巨量登录", self.login),
+            ("一键自检", self.check), ("打开日志", self.open_logs),
         ]
         for index, (label, command) in enumerate(actions):
-            tk.Button(controls, text=label, width=15, height=2, command=command).grid(row=index // 3, column=index % 3, padx=5, pady=5, sticky="ew")
-        for index in range(3):
+            ttk.Button(controls, text=label, command=command).grid(row=index // 4, column=index % 4, padx=4, pady=3, sticky="ew")
+        more_tools = ttk.Menubutton(controls, text="更多工具")
+        menu = tk.Menu(more_tools, tearoff=False)
+        for label, command in (
+            ("刷新状态", self.show_status),
+            ("写入授权码", self.authorize),
+            ("导入账户授权", self.import_accounts),
+            ("仅导入账号", self.import_accounts_only),
+            ("账户接口信息", self.open_accounts),
+        ):
+            menu.add_command(label=label, command=command)
+        more_tools.configure(menu=menu)
+        more_tools.grid(row=len(actions) // 4, column=len(actions) % 4, padx=4, pady=3, sticky="ew")
+        for index in range(4):
             controls.grid_columnconfigure(index, weight=1)
         settings = tk.Frame(root)
         settings.pack(fill="x", padx=18, pady=8)
         tk.Label(settings, text="同时检测账户数：").pack(side="left")
-        current = max(1, int(read_json(CONFIG_FILE).get("parallel_browser_count", 3)))
+        config = read_json(CONFIG_FILE)
+        current = max(1, int(config.get("parallel_browser_count", 3)))
         self.parallel = tk.Spinbox(settings, from_=1, to=10, width=5)
         self.parallel.delete(0, "end")
         self.parallel.insert(0, str(current))
         self.parallel.pack(side="left")
         tk.Button(settings, text="保存", command=self.save_parallel).pack(side="left", padx=8)
-        self.output = tk.Text(root, font=("Consolas", 10), wrap="word")
-        self.output.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        self.auto_preview_enabled, preview_controls = auto_preview_controls(
+            settings, CONFIG_FILE, config, import_module("preview_settings"), self.show_auto_preview_saved,
+        )
+        preview_controls.pack(side="left", padx=(12, 0))
+        self.details = ttk.Notebook(root)
+        self.details.pack(fill="x", padx=14, pady=(0, 12))
+        self.logs = tk.Text(self.details, height=6, font=("Consolas", 10), wrap="word", state="disabled")
+        self.output = tk.Text(self.details, height=6, font=("Consolas", 10), wrap="word", state="disabled")
+        self.details.add(self.logs, text="监控状态与日志")
+        self.details.add(self.output, text="操作结果")
         self.refresh()
         root.after(60000, self.auto_refresh)
 
+    def write_details(self, widget, text):
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("end", text)
+        widget.see("end")
+        widget.configure(state="disabled")
+
     def show(self, text):
-        self.output.delete("1.0", "end")
-        self.output.insert("end", text)
-        self.output.see("end")
+        self.write_details(self.output, text)
+        self.details.select(self.output)
 
     def background(self, title, callback):
         self.show(title + "...\n")
@@ -298,29 +373,79 @@ class DesktopApp:
                 text = result if isinstance(result, str) else str(result)
             except Exception as exc:
                 text = f"操作失败：{exc}"
-            self.root.after(0, lambda: self.show(text))
+            def finish():
+                self.balances.reload_accounts()
+                self.show(text)
+            self.root.after(0, finish)
         threading.Thread(target=work, daemon=True).start()
 
-    def refresh(self):
-        lock = read_json(SUPERVISOR_LOCK)
-        running = bool(lock.get("pid") and pid_running(lock.get("pid")))
-        state = "正常运行" if running else "未运行"
-        text = f"监控状态：{state}\n"
+    def update_monitor_status(self, state, running=False):
+        preview = preview_queue_summary(running) if self.auto_preview_enabled.get() else "自动预览已关闭"
+        self.monitor_status.configure(text=f"监控：{state}\n{preview}")
+
+    def refresh(self, snapshot=None):
+        lock, state = monitor_process_status() if snapshot is None else snapshot
+        running = state == "后台进程运行中"
+        if not running and self.monitor_start_deadline is not None:
+            state = "启动中"
+        self.update_monitor_status(state, running)
+        text = f"监控状态：{state}\n数据目录：{DATA_DIR}\n"
         if lock:
             text += f"启动时间：{lock.get('started_at', '未知')}\n"
         text += f"已配置账户端口：{', '.join(map(str, configured_ports())) or '无'}\n\n最近日志：\n{tail_log()}"
-        self.show(text)
+        self.write_details(self.logs, text)
+        self.balances.reload_accounts()
+
+    def show_status(self):
+        self.refresh()
+        self.details.select(self.logs)
 
     def auto_refresh(self):
         self.refresh()
         self.root.after(60000, self.auto_refresh)
 
     def start(self):
-        ok, message = start_monitor()
-        self.show(message)
+        if self.monitor_start_deadline is not None:
+            return
+        try:
+            ok, message = start_monitor()
+        except OSError as error:
+            self.show(f"监控启动失败：{error}")
+            self.refresh()
+            return
+        if not ok:
+            self.refresh()
+            self.show(message)
+            return
+        self.monitor_start_deadline = time.monotonic() + MONITOR_START_TIMEOUT_SECONDS
+        self.update_monitor_status("启动中")
+        self.show("正在启动监控，等待后台进程就绪…")
+        self.monitor_start_job = self.root.after(MONITOR_START_POLL_MS, self.check_monitor_start)
+
+    def check_monitor_start(self):
+        self.monitor_start_job = None
+        snapshot = monitor_process_status()
+        if snapshot[1] == "后台进程运行中":
+            self.monitor_start_deadline = None
+            self.refresh(snapshot)
+            self.show("监控已启动。")
+        elif time.monotonic() >= self.monitor_start_deadline:
+            self.monitor_start_deadline = None
+            self.refresh(snapshot)
+            self.show("暂未确认监控启动，请查看监控日志或运行一键自检。")
+        else:
+            self.monitor_start_job = self.root.after(MONITOR_START_POLL_MS, self.check_monitor_start)
+
+    def cancel_monitor_start_check(self):
+        if self.monitor_start_job is not None:
+            self.root.after_cancel(self.monitor_start_job)
+            self.monitor_start_job = None
+        self.monitor_start_deadline = None
 
     def stop(self):
+        self.cancel_monitor_start_check()
         stopped = stop_monitor()
+        self.refresh()
         self.show("监控和专用浏览器已停止。\n" + ("\n".join(stopped) if stopped else "未发现运行中的后台进程。"))
 
     def login(self):
@@ -376,7 +501,12 @@ class DesktopApp:
         except Exception as exc:
             messagebox.showerror("保存失败", str(exc))
 
+    def show_auto_preview_saved(self, message):
+        self.refresh()
+        self.show(message)
+
     def close(self):
+        self.cancel_monitor_start_check()
         stop_monitor()
         self.root.destroy()
 
@@ -394,7 +524,7 @@ def main():
     if args.release_check:
         if args.report is None:
             return 2
-        for name in ("requests", "websocket", "dotenv", "tkinter"):
+        for name in ("requests", "websocket", "dotenv", "tkinter", "unit_preview_browser", "preview_tabs", "unit_list_refresh"):
             importlib.import_module(name)
         importlib.import_module("ssl").create_default_context()
         tk.Tcl()
@@ -405,7 +535,7 @@ def main():
             return 2
         # Construct the interface without starting workers or executing its close handler.
         root = tk.Tk()
-        DesktopApp(root)
+        DesktopApp(root, auto_balance_refresh=False)
         root.update_idletasks()
         args.report.write_text(json.dumps({"version": APP_VERSION, "title": root.title(), "worker_started": False}), encoding="utf-8")
         root.after(500, root.destroy)
