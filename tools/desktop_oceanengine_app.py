@@ -25,7 +25,7 @@ from config_validation import enabled_main_accounts, validate_monitor_config
 
 
 CREATE_NO_WINDOW = 0x08000000
-APP_VERSION = "1.3.17"
+APP_VERSION = "1.3.18"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 EXE_DIR = Path(sys.executable).resolve().parent
 APP_DIR = (EXE_DIR.parent if EXE_DIR.name.lower() == "app" else EXE_DIR) if IS_FROZEN else Path(__file__).resolve().parents[1]

@@ -140,7 +140,7 @@ def main():
     sha = sha256_file(archive)
     manifest = {
         "productId": PRODUCT, "version": version, "url": package_url(version), "sha256": sha,
-        "notes": "缩短页面和二维码查询等待，减少重复刷新授权，逐个核对推广关闭结果。",
+        "notes": "页面卡住后自动换页或重开浏览器并立即补扫。关推广后自动复查，仍符合条件的单元自动补关。",
     }
     (RELEASES_DIR / f"{PRODUCT}-{version}-latest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     site = {"productId": PRODUCT, "version": version, "sha256": sha, "fullPackageUrl": package_url(version)}

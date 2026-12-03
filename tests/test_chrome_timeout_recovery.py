@@ -63,12 +63,14 @@ class BrowserTimeoutRecoveryTests(unittest.TestCase):
             preview_info=DEFAULT,
             close_unit_open_api=DEFAULT,
             monitor_stopping=DEFAULT,
+            rebuild_account_listing=DEFAULT,
             restart_chrome=DEFAULT,
             save_state=DEFAULT,
             log=DEFAULT,
         ))
         self.deps["ensure_chrome"].side_effect = lambda config, _: config["chrome_debug_port"]
         self.deps["monitor_stopping"].return_value = False
+        self.deps["rebuild_account_listing"].return_value = False
         self.deps["save_state"].return_value = True
         self.deps["restart_chrome"].return_value = 9401
         self.deps["close_unit_open_api"].return_value = {

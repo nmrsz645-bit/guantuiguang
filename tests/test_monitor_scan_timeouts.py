@@ -46,6 +46,7 @@ class MonitorScanTests(unittest.TestCase):
             preview_info=DEFAULT,
             close_unit_open_api=DEFAULT,
             monitor_stopping=DEFAULT,
+            rebuild_account_listing=DEFAULT,
             restart_chrome=DEFAULT,
             save_state=DEFAULT,
             log=DEFAULT,
@@ -55,6 +56,7 @@ class MonitorScanTests(unittest.TestCase):
         self.browser.target_id = None
         self.deps["ensure_chrome"].return_value = self.PORT
         self.deps["monitor_stopping"].return_value = False
+        self.deps["rebuild_account_listing"].return_value = False
         self.deps["save_state"].return_value = True
         self.deps["STATE_SAVE_PENDING"].is_set.return_value = False
         self.deps["list_units"].return_value = {
@@ -111,7 +113,7 @@ class MonitorScanTests(unittest.TestCase):
         self.deps["restart_chrome"].assert_called_once()
         self.assertEqual(
             [request.args[2] for request in self.deps["preview_info"].call_args_list],
-            [self.SLOW_UNIT_ID] * monitor.CHROME_TIMEOUT_RESTART_THRESHOLD,
+            [self.SLOW_UNIT_ID] * (monitor.CHROME_TIMEOUT_RESTART_THRESHOLD + 1),
         )
         self.deps["close_unit_open_api"].assert_not_called()
 
@@ -147,7 +149,8 @@ class MonitorScanTests(unittest.TestCase):
                 rejected = self.state["units"][f"{self.ACCOUNT_ID}:{self.SLOW_UNIT_ID}"]
                 confirmed = self.state["units"][f"{self.ACCOUNT_ID}:{self.READY_UNIT_ID}"]
                 self.assertNotIn("closed_at", rejected)
-                self.assertIn("closed_at", confirmed)
+                self.assertNotIn("closed_at", confirmed)
+                self.assertEqual(confirmed["close_verification"]["outcome"], "accepted")
                 self.assertEqual(result["errors"], 1)
                 self.assertEqual(result["closed_count"], 1)
                 self.assertEqual(close.call_count, 2)

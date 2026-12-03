@@ -1,4 +1,5 @@
 import argparse
+import http.client
 import json
 import math
 import os
@@ -11,14 +12,15 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from dedicated_chrome_restart import stop_dedicated_chrome
 from preview_settings import preview_wait_minutes
-from preview_tabs import close_preview_tab, create_preview_tab, find_preview_tab, is_preview_tab
+from preview_tabs import TARGET_ID, close_preview_tab, create_preview_tab, find_preview_tab, is_preview_tab
 from unit_list_refresh import refresh_unit_list
 from unit_preview_browser import close_unit_preview, open_unit_preview, owns_unit_preview
 
@@ -77,7 +79,11 @@ class AuthRequired(RuntimeError):
     pass
 
 
-class BrowserCommandTimeout(RuntimeError):
+class BrowserUnavailable(RuntimeError):
+    pass
+
+
+class BrowserCommandTimeout(BrowserUnavailable):
     pass
 
 
@@ -86,19 +92,18 @@ class BrowserTimeoutRecovery:
         self.timeouts = {}
         self.attempts = {}
         self.last_attempt = {}
+        self.awaiting_recovery = {}
 
-    def after_scan(self, config, state, advertisers, timed_out, responses):
+    def after_scan(self, config, state, advertisers, timed_out, responses, rescan):
         port = config["chrome_debug_port"]
         browser = port, config["chrome_profile_dir"]
         previous = self.timeouts.get(browser, {})
         consecutive = {item: previous.get(item, 0) + 1 for item in timed_out}
         self.timeouts[browser] = consecutive
-        if responses == len(advertisers):
-            if self.attempts.pop(browser, 0):
-                log("专用 Chrome 已恢复响应", port=port)
-            self.last_attempt.pop(browser, None)
+        if self._reset_if_recovered(browser, advertisers, responses):
             return
-        if max(consecutive.values(), default=0) < CHROME_TIMEOUT_RESTART_THRESHOLD:
+        affected = [item for item in advertisers if consecutive.get(item, 0) >= CHROME_TIMEOUT_RESTART_THRESHOLD]
+        if not affected:
             return
         attempts = self.attempts.get(browser, 0)
         if attempts >= CHROME_RESTART_MAX_ATTEMPTS or monitor_stopping():
@@ -106,21 +111,61 @@ class BrowserTimeoutRecovery:
         now = time.monotonic()
         if browser in self.last_attempt and now - self.last_attempt[browser] < CHROME_RESTART_COOLDOWN_SECONDS:
             return
+        self.last_attempt[browser] = now
+        self.awaiting_recovery.setdefault(browser, set()).update(affected)
+        self.timeouts[browser] = {}
+        for advertiser in affected:
+            if monitor_stopping():
+                return
+            try:
+                replaced = rebuild_account_listing(port, advertiser)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                replaced = False
+            if replaced and not monitor_stopping():
+                log("已重建专用 Chrome 列表页，立即补扫", port=port, advertiser_id=advertiser)
+                rescan(advertiser)
+                if advertiser not in timed_out:
+                    continue
+            break
+        else:
+            self._reset_if_recovered(browser, advertisers, responses)
+            return
+        if monitor_stopping():
+            return
         attempts += 1
         self.attempts[browser] = attempts
-        self.last_attempt[browser] = now
-        self.timeouts[browser] = {}
-        log("扫描时连续等待浏览器超时，正在重开专用 Chrome", port=port, attempt=attempts,
-            timeout_rounds=max(consecutive.values()))
+        log("列表页未能恢复扫描，正在重开专用 Chrome", port=port, attempt=attempts)
         try:
             restart_chrome(config, state, advertisers)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             log("专用 Chrome 自动重开未完成，继续定时检测", port=port, attempt=attempts,
                 reason=str(exc) if type(exc) is RuntimeError else type(exc).__name__)
         else:
-            log("专用 Chrome 已重开，下轮继续读取单元列表", port=port, attempt=attempts)
+            log("专用 Chrome 已重开，立即补扫受影响账户", port=port, attempt=attempts)
+            for advertiser in advertisers:
+                if advertiser in timed_out and not monitor_stopping():
+                    rescan(advertiser)
+        if self._reset_if_recovered(browser, advertisers, responses):
+            return
         if attempts == CHROME_RESTART_MAX_ATTEMPTS:
             log("专用 Chrome 本次故障已用完自动重开次数，继续定时检测", port=port, attempts=attempts)
+
+    def _reset_if_recovered(self, browser, advertisers, responses):
+        targets = self.awaiting_recovery.get(browser)
+        if targets is not None:
+            targets.intersection_update(advertisers)
+            targets.difference_update(responses)
+            if targets:
+                return False
+            self.awaiting_recovery.pop(browser, None)
+        elif not all(item in responses for item in advertisers):
+            return False
+        if not self.timeouts.get(browser):
+            self.timeouts.pop(browser, None)
+        self.attempts.pop(browser, None)
+        if self.last_attempt.pop(browser, None) is not None:
+            log("专用 Chrome 已恢复读取单元列表", port=browser[0])
+        return True
 
 
 def now_text():
@@ -449,23 +494,195 @@ def http_json(url, timeout=10, method="GET", body=None, headers=None):
         }
 
 
-def devtools_url(port, path):
-    return f"http://127.0.0.1:{port}{path}"
+LISTING_ORIGIN = "https://ad.oceanengine.com"
+LISTING_PATH = "/promotion/promote-manage/ad"
+LISTING_REBUILD_SECONDS = 10
+_preferred_listing_targets = {}
+_pending_listing_targets = {}
 
 
-def devtools_targets(port):
-    targets = http_json(devtools_url(port, "/json"), timeout=3)
+def _devtools_request(port, path, *, method="GET", timeout=3):
+    # Use the local socket directly so a proxy or redirect cannot handle DevTools requests.
+    with closing(http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)) as client:
+        client.request(method, path)
+        with client.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"Chrome 调试接口状态码 {response.status}")
+            return response.read()
+
+
+def devtools_targets(port, *, timeout=3):
+    try:
+        targets = json.loads(_devtools_request(port, "/json", timeout=timeout))
+    except (OSError, RuntimeError, http.client.HTTPException, ValueError) as error:
+        log("Chrome 调试端口未返回页面列表", port=port, reason=type(error).__name__)
+        return []
     if isinstance(targets, list):
-        return targets
-    log("Chrome 调试端口未返回页面列表", port=port, result_type=type(targets).__name__, result=str(targets)[:500])
+        return [target for target in targets if isinstance(target, dict)]
+    log("Chrome 调试端口未返回页面列表", port=port, result_type=type(targets).__name__)
     return []
 
 
-def open_devtools_page(port, url):
+def open_devtools_page(port, url, *, timeout=5):
     encoded = urllib.parse.quote(url, safe=":/?&=%")
-    req = urllib.request.Request(devtools_url(port, f"/json/new?{encoded}"), method="PUT")
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return json.loads(_devtools_request(port, f"/json/new?{encoded}", method="PUT", timeout=timeout))
+
+
+def _local_page_target(target, port):
+    if not isinstance(target, dict):
+        return False
+    target_id = target.get("id")
+    if target.get("type") != "page" or not isinstance(target_id, str) or not TARGET_ID.fullmatch(target_id):
+        return False
+    try:
+        debugger = urllib.parse.urlsplit(target.get("webSocketDebuggerUrl") or "")
+    except (TypeError, ValueError):
+        return False
+    return (
+        debugger.scheme == "ws" and debugger.netloc in {f"127.0.0.1:{port}", f"localhost:{port}"}
+        and debugger.path == f"/devtools/page/{target_id}" and not debugger.query and not debugger.fragment
+    )
+
+
+def _verified_listing_target(target, port, advertiser_id, marker):
+    if not _local_page_target(target, port):
+        return False
+    try:
+        page = urllib.parse.urlsplit(target.get("url") or "")
+    except (TypeError, ValueError):
+        return False
+    return (
+        page.scheme == "https" and page.netloc == "ad.oceanengine.com"
+        and page.path.rstrip("/") == LISTING_PATH
+        and urllib.parse.parse_qs(page.query, keep_blank_values=True).get("aadvid") == [advertiser_id]
+        and page.fragment == marker
+    )
+
+
+def _listing_ready(cdp, advertiser_id, *, timeout):
+    advertiser = json.dumps(advertiser_id)
+    return cdp.eval(
+        f"""(() => {{
+            const accounts = new URLSearchParams(location.search).getAll("aadvid");
+            return location.origin === "{LISTING_ORIGIN}"
+                && location.pathname.replace(/[/]$/, "") === "{LISTING_PATH}"
+                && accounts.length === 1 && accounts[0] === {advertiser}
+                && !location.hash.startsWith("#guantuiguang-preview-")
+                && document.readyState !== "loading";
+        }})()""",
+        timeout=timeout,
+    ) is True
+
+
+def _close_owned_listing(port, advertiser_id, metadata, *, excluded_targets=(), timeout=2):
+    target_id, marker = metadata
+    deadline = time.monotonic() + timeout
+    targets = devtools_targets(port, timeout=timeout)
+    if not targets:
+        return False
+    if target_id is None:
+        marked = [item for item in targets if _verified_listing_target(item, port, advertiser_id, marker)]
+        if len(marked) > 1:
+            return False
+        target = marked[0] if marked else None
+    else:
+        target = next((item for item in targets if item.get("id") == target_id), None)
+    if target is None:
+        return True
+    remaining = deadline - time.monotonic()
+    if (
+        remaining <= 0 or monitor_stopping() or target["id"] in excluded_targets
+        or not _verified_listing_target(target, port, advertiser_id, marker)
+    ):
+        return False
+    try:
+        _devtools_request(port, f"/json/close/{target['id']}", timeout=remaining)
+    except (OSError, RuntimeError, http.client.HTTPException):
+        return False
+    return True
+
+
+def rebuild_account_listing(port, advertiser_id, *, excluded_targets=()):
+    """Prepare a responsive exact-account tab and reserve it for the next actual scan."""
+    advertiser_id = str(advertiser_id)
+    if not advertiser_id.isascii() or not advertiser_id.isdigit() or monitor_stopping():
+        return False
+    port = int(port)
+    if not 1 <= port <= 65535:
+        return False
+    key = port, advertiser_id
+    excluded_targets = set(excluded_targets)
+    deadline = time.monotonic() + LISTING_REBUILD_SECONDS
+    # When a previous candidate could not be removed, reuse it or wait for Chrome
+    # to release it. Each account can have at most one preferred and one spare tab.
+    spare = _pending_listing_targets.get(key)
+    if spare and spare[0] in excluded_targets:
+        return False
+    if spare and _close_owned_listing(port, advertiser_id, spare, excluded_targets=excluded_targets):
+        _pending_listing_targets.pop(key, None)
+        spare = None
+    try:
+        if not spare:
+            marker = "guantuiguang-listing-" + uuid.uuid4().hex
+            url = f"{LISTING_ORIGIN}{LISTING_PATH}?aadvid={advertiser_id}#{marker}"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or monitor_stopping():
+                return False
+            try:
+                created = open_devtools_page(port, url, timeout=min(5, remaining))
+            except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+                # Chrome may create the page without returning its ID.
+                _pending_listing_targets[key] = (None, marker)
+                return False
+            if not _local_page_target(created, port):
+                _pending_listing_targets[key] = (None, marker)
+                return False
+            if created["id"] in excluded_targets:
+                return False
+            spare = created["id"], marker
+            _pending_listing_targets[key] = spare
+        target_id, marker = spare
+        if target_id in excluded_targets:
+            return False
+        while (remaining := deadline - time.monotonic()) > 0 and not monitor_stopping():
+            targets = devtools_targets(port, timeout=min(2, remaining))
+            matching = [
+                item for item in targets
+                if (target_id is None or item.get("id") == target_id)
+                and item.get("id") not in excluded_targets
+                and _verified_listing_target(item, port, advertiser_id, marker)
+            ]
+            target = matching[0] if len(matching) == 1 else None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if target:
+                try:
+                    with Cdp(port, advertiser_id, target=target, connect_timeout=min(1, remaining)) as cdp:
+                        remaining = deadline - time.monotonic()
+                        ready = remaining > 0 and _listing_ready(cdp, advertiser_id, timeout=min(2, remaining))
+                except Exception:
+                    ready = False
+                if ready and time.monotonic() < deadline and not monitor_stopping():
+                    old = _preferred_listing_targets.get(key)
+                    current = target["id"], marker
+                    _preferred_listing_targets[key] = current
+                    _pending_listing_targets.pop(key, None)
+                    if old and old != current and not _close_owned_listing(
+                        port, advertiser_id, old, excluded_targets=excluded_targets,
+                    ):
+                        _pending_listing_targets[key] = old
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.25, remaining))
+    except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+        pass
+    if spare and not monitor_stopping() and _close_owned_listing(
+        port, advertiser_id, spare, excluded_targets=excluded_targets,
+    ):
+        _pending_listing_targets.pop(key, None)
+    return False
 
 
 def ensure_chrome(config, first_advertiser):
@@ -498,7 +715,7 @@ def ensure_chrome(config, first_advertiser):
         except Exception:
             pass
         time.sleep(1)
-    raise RuntimeError("专用 Chrome 启动失败，请先运行 打开巨量登录.bat")
+    raise BrowserUnavailable("专用 Chrome 启动后未在限时内提供调试页面")
 
 
 def monitor_stopping():
@@ -517,7 +734,7 @@ def restart_chrome(config, state, advertisers):
 
 
 class Cdp:
-    def __init__(self, port, advertiser_id, *, target=None, excluded_targets=(), connect_timeout=60):
+    def __init__(self, port, advertiser_id, *, target=None, excluded_targets=(), connect_timeout=10):
         if websocket is None:
             raise RuntimeError("缺少 websocket-client，请先运行 首次安装.bat")
         self.port = port
@@ -532,9 +749,14 @@ class Cdp:
     def __enter__(self):
         target = self.target if self.target is not None else self.pick_target()
         self.target_id = target.get("id")
-        self.ws = websocket.create_connection(
-            target["webSocketDebuggerUrl"], timeout=self.connect_timeout, suppress_origin=True,
-        )
+        try:
+            self.ws = websocket.create_connection(
+                target["webSocketDebuggerUrl"], timeout=self.connect_timeout, suppress_origin=True,
+            )
+        except (websocket.WebSocketTimeoutException, TimeoutError) as exc:
+            raise BrowserCommandTimeout("连接专用 Chrome 页面超时") from exc
+        except (websocket.WebSocketException, OSError) as exc:
+            raise BrowserUnavailable("无法连接专用 Chrome 页面") from exc
         self.ws.settimeout(45)
         return self
 
@@ -554,6 +776,17 @@ class Cdp:
             and target.get("id") not in self.excluded_targets
             and not is_preview_tab(target)
         ]
+        key = int(self.port), self.advertiser_id
+        preferred = _preferred_listing_targets.get(key)
+        if preferred:
+            preferred_id, marker = preferred
+            for target in pages:
+                if target.get("id") == preferred_id and _verified_listing_target(
+                    target, self.port, self.advertiser_id, marker,
+                ):
+                    return target
+            if targets:
+                _preferred_listing_targets.pop(key, None)
         account_pages = []
         for target in pages:
             url = urllib.parse.urlsplit(target.get("url") or "")
@@ -578,25 +811,27 @@ class Cdp:
                 return target
         if pages:
             return pages[0]
-        raise RuntimeError("没有找到可调试的 Chrome 页面")
+        raise BrowserUnavailable("没有找到可调试的 Chrome 页面")
 
     def command(self, method, params, *, timeout=45):
         msg_id = self.next_id
         self.next_id += 1
         deadline = time.monotonic() + timeout
-        self.ws.settimeout(timeout)
-        self.ws.send(json.dumps({"id": msg_id, "method": method, "params": params}))
-        while (remaining := deadline - time.monotonic()) > 0:
-            self.ws.settimeout(remaining)
-            try:
+        try:
+            self.ws.settimeout(timeout)
+            self.ws.send(json.dumps({"id": msg_id, "method": method, "params": params}))
+            while (remaining := deadline - time.monotonic()) > 0:
+                self.ws.settimeout(remaining)
                 res = json.loads(self.ws.recv())
-            except (websocket.WebSocketTimeoutException, TimeoutError) as exc:
-                raise BrowserCommandTimeout(f"浏览器接口等待超时 {timeout} 秒，已跳过本轮") from exc
-            if res.get("id") != msg_id:
-                continue
-            if res.get("error"):
-                raise RuntimeError("浏览器未能执行请求")
-            return res.get("result") or {}
+                if res.get("id") != msg_id:
+                    continue
+                if res.get("error"):
+                    raise RuntimeError("浏览器未能执行请求")
+                return res.get("result") or {}
+        except (websocket.WebSocketTimeoutException, TimeoutError) as exc:
+            raise BrowserCommandTimeout(f"浏览器接口等待超时 {timeout} 秒，已跳过本轮") from exc
+        except (websocket.WebSocketConnectionClosedException, OSError) as exc:
+            raise BrowserUnavailable("专用 Chrome 页面连接中断") from exc
         raise BrowserCommandTimeout("CDP 执行超时")
 
     def eval(self, expression, *, timeout=45):
@@ -792,17 +1027,52 @@ def close_result_confirms_unit(result, promotion_id):
     return isinstance(confirmed, list) and any(str(item) == str(promotion_id) for item in confirmed)
 
 
-def is_unit_open(ad):
-    text = " ".join(str(ad.get(k) or "") for k in [
+def unit_status_text(ad):
+    return " ".join(str(ad.get(k) or "") for k in [
         "promotion_status_name",
         "promotion_status_first_name",
         "promotion_status_second_name",
-        "project_status_name",
     ])
+
+
+def is_unit_open(ad):
+    text = f"{unit_status_text(ad)} {ad.get('project_status_name') or ''}"
     opt = ad.get("ad_opt_status")
     if any(word in text for word in ("已暂停", "已删除")):
         return False
     return opt == 0 or any(word in text for word in ("投放中", "启用中"))
+
+
+def unit_reported_off(ad):
+    opt = ad.get("ad_opt_status")
+    if (type(opt) is int and opt in (0, 1)) or opt in ("0", "1"):
+        return str(opt) == "1"
+    return any(
+        word in unit_status_text(ad) for word in ("已暂停", "已删除", "已关闭", "已停用")
+    )
+
+
+def prepare_close_verification(state, unit_state):
+    retry_delays = (10, 30, 60, 120)
+    now = time.time()
+    with STATE_WRITE_LOCK:
+        previous = unit_state.get("close_verification")
+        if previous and 0 < previous["retry_after"] - now <= retry_delays[-1]:
+            return None
+        attempts = previous["attempts"] + 1 if previous else 1
+        delay = retry_delays[min(attempts - 1, len(retry_delays) - 1)]
+        pending = {"attempts": attempts, "retry_after": now + delay, "outcome": "awaiting_response"}
+        unit_state["close_verification"] = pending
+    # Save the intention before sending the request. After a crash, the next
+    # scan can use the actual switch state even when the response was lost.
+    if save_state(state):
+        return pending, delay
+    with STATE_WRITE_LOCK:
+        if previous:
+            unit_state["close_verification"] = previous
+        else:
+            unit_state.pop("close_verification", None)
+    return None
 
 
 def ad_summary(ad):
@@ -1153,8 +1423,12 @@ def refresh_listing_if_due(cdp, advertiser_id):
     return result
 
 
-def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=False, *, browser_jobs=None):
+def scan_advertiser(
+    config, state, port, advertiser_id, once=False, no_close=False, *, browser_jobs=None, attempted_closes=None,
+):
     advertiser_id = str(advertiser_id)
+    if attempted_closes is None:
+        attempted_closes = set()
     preview_enabled = config.get("auto_preview_enabled") is True
     can_queue = preview_enabled and not (once or no_close or config.get("dry_run"))
     pre_click_wait_seconds = preview_wait_minutes(config) * 60
@@ -1164,6 +1438,8 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
     open_count = 0
     qr_ready_count = 0
     closed_count = 0
+    verified_close_count = 0
+    close_state_changed = False
     errors = 0
     candidates = {}
     observed_units = set()
@@ -1242,6 +1518,8 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
                 if key in observed_units:
                     continue
                 observed_units.add(key)
+                is_open = is_unit_open(ad)
+                verified_close = False
                 with STATE_WRITE_LOCK:
                     unit_state = units.setdefault(key, {})
                     seen_at = now_text()
@@ -1255,9 +1533,22 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
                         "last_seen_at": seen_at,
                         "last_status": summary,
                     })
-                    if not is_unit_open(ad):
+                    pending_close = unit_state.get("close_verification")
+                    if (pending_close or unit_state.get("close_verified_at")) and unit_reported_off(ad):
+                        is_open = False
+                        if pending_close:
+                            unit_state.pop("close_verification")
+                            unit_state["closed_at"] = seen_at
+                            unit_state["close_verified_at"] = seen_at
+                            verified_close = True
+                    if not is_open:
                         unit_state.pop("qr_wait", None)
-                        continue
+                if verified_close:
+                    close_state_changed = True
+                    verified_close_count += 1
+                    log("列表已确认单元开关关闭", advertiser_id=advertiser_id, promotion_id=promotion_id)
+                if not is_open:
+                    continue
 
                 open_count += 1
                 log("发现打开状态单元", advertiser_id=advertiser_id, unit=summary)
@@ -1270,10 +1561,12 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
                         # A slow QR request alone does not prevent checking later units.
                         try:
                             cdp.eval("1", timeout=BROWSER_HEALTH_PROBE_SECONDS)
-                        except BrowserCommandTimeout:
+                        except BrowserUnavailable:
                             raise
                         except Exception:
                             pass
+                    elif isinstance(exc, BrowserUnavailable):
+                        raise
                     prev = {}
                     log("二维码查询异常", advertiser_id=advertiser_id, promotion_id=promotion_id, error=type(exc).__name__)
                 result = preview_status(prev)
@@ -1341,27 +1634,43 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
                 if config.get("dry_run") or no_close:
                     log("测试模式：二维码已生成但不关闭", advertiser_id=advertiser_id, promotion_id=promotion_id, name=summary["name"])
                     continue
-                if STATE_SAVE_PENDING.is_set():
+                if key in attempted_closes or STATE_SAVE_PENDING.is_set():
                     continue
-                close_result = close_unit_open_api(config, advertiser_id, promotion_id)
+                verification = prepare_close_verification(state, unit_state)
+                if verification is None:
+                    continue
+                pending, delay = verification
+                attempted_closes.add(key)
+                if pending["attempts"] > 1:
+                    log("复查仍开启，按原条件补关", advertiser_id=advertiser_id, promotion_id=promotion_id)
+                try:
+                    close_result = close_unit_open_api(config, advertiser_id, promotion_id)
+                except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+                    close_result = {
+                        "code": "invalid_response",
+                        "message": "关闭请求未收到可核对的回执",
+                        "result_type": type(exc).__name__,
+                    }
                 if not isinstance(close_result, dict):
                     close_result = {
                         "code": "invalid_response",
                         "message": "关闭接口未返回 JSON 对象",
                         "result_type": type(close_result).__name__,
                     }
-                if is_refresh_invalid(close_result):
-                    write_auth_status("需要重新授权", close_result.get("message") or "关闭接口提示授权失效")
-                    raise AuthRequired("巨量授权已失效，请运行 重新授权并写入.bat")
-                closed = close_result_confirms_unit(close_result, promotion_id)
+                accepted = close_result_confirms_unit(close_result, promotion_id)
                 with STATE_WRITE_LOCK:
                     unit_state["last_close_attempt_at"] = now_text()
                     unit_state["last_close_result"] = close_result
-                    if closed:
-                        unit_state["closed_at"] = now_text()
-                if closed:
+                    pending["outcome"] = "accepted" if accepted else "unconfirmed"
+                    pending["retry_after"] = time.time() + delay
+                close_state_changed = True
+                if is_refresh_invalid(close_result):
+                    write_auth_status("需要重新授权", close_result.get("message") or "关闭接口提示授权失效")
+                    raise AuthRequired("巨量授权已失效，请运行 重新授权并写入.bat")
+                if accepted:
                     closed_count += 1
-                    log("已关闭单元开关", advertiser_id=advertiser_id, promotion_id=promotion_id, name=summary["name"], result=close_result.get("data"))
+                    log("平台已接受关闭请求，等待列表复查", advertiser_id=advertiser_id,
+                        promotion_id=promotion_id, name=summary["name"], result=close_result.get("data"))
                 else:
                     errors += 1
                     code = close_result.get("code")
@@ -1369,7 +1678,6 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
                     log("关闭单元失败", advertiser_id=advertiser_id, promotion_id=promotion_id,
                         code=code, api_message=message, http_status=close_result.get("http_status"),
                         result=close_result)
-                save_state(state)
             last_page = page >= total_pages if total_pages is not None else len(ads) < page_size
             if last_page:
                 complete = True
@@ -1380,9 +1688,12 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
         "open_count": open_count,
         "qr_ready_count": qr_ready_count,
         "closed_count": closed_count,
+        "verified_close_count": verified_close_count,
         "errors": errors,
     }
     if browser_jobs is None:
+        if close_state_changed:
+            save_state(state)
         if candidates:
             start_queued_previews(state, port, {advertiser_id: candidates})
         result["preview_queue"] = update_preview_queue_summary(
@@ -1398,31 +1709,57 @@ def run_cycle_sequential(config, state, accounts, once=False, no_close=False, *,
     preview_enabled = config.get("auto_preview_enabled") is True
     for account in accounts:
         acct_config = account_config(config, account)
-        advertisers = account["advertiser_ids"]
+        advertisers = [str(item) for item in account["advertiser_ids"]]
+        port = acct_config["chrome_debug_port"]
         timed_out = set()
-        responses = 0
+        responses = set()
+        attempted_closes = set()
+        browser_jobs = {}
+        results = {}
+
+        def scan(advertiser_id):
+            timed_out.discard(advertiser_id)
+            responses.discard(advertiser_id)
+            browser_jobs.pop(advertiser_id, None)
+            try:
+                item = scan_advertiser(
+                    acct_config, state, port, advertiser_id, once=once, no_close=no_close,
+                    browser_jobs=browser_jobs, attempted_closes=attempted_closes,
+                )
+                job = browser_jobs.get(advertiser_id)
+                if (job and job[2]) or item.get("rows_seen"):
+                    responses.add(advertiser_id)
+            except Exception as exc:
+                if isinstance(exc, BrowserUnavailable):
+                    timed_out.add(advertiser_id)
+                log("检测账号失败", main_account=account["name"], main_account_id=account["id"],
+                    advertiser_id=advertiser_id, error=str(exc), traceback=traceback.format_exc())
+                item = {"advertiser_id": advertiser_id, "errors": 1, "error": str(exc)}
+            item["main_account"] = account["name"]
+            item["main_account_id"] = account["id"]
+            results[advertiser_id] = item
+            save_state(state)
+
         try:
-            port = ensure_chrome(acct_config, advertisers[0])
-            if not once:
-                retry_blocked_preview_tabs(state, port)
-            log("开始检测主账户", main_account=account["name"], main_account_id=account["id"], port=port, advertisers=advertisers)
-            browser_jobs = {}
-            for advertiser_id in advertisers:
-                try:
-                    item = scan_advertiser(
-                        acct_config, state, port, str(advertiser_id), once=once, no_close=no_close,
-                        browser_jobs=browser_jobs,
-                    )
-                    item["main_account"] = account["name"]
-                    item["main_account_id"] = account["id"]
-                    summaries.append(item)
-                    responses += 1
-                except Exception as exc:
-                    if isinstance(exc, BrowserCommandTimeout):
-                        timed_out.add(advertiser_id)
-                    log("检测账号失败", main_account=account["name"], main_account_id=account["id"], advertiser_id=str(advertiser_id), error=str(exc), traceback=traceback.format_exc())
-                    summaries.append({"main_account": account["name"], "main_account_id": account["id"], "advertiser_id": str(advertiser_id), "errors": 1, "error": str(exc)})
-                save_state(state)
+            try:
+                port = ensure_chrome(acct_config, advertisers[0])
+            except BrowserUnavailable as exc:
+                timed_out.update(advertisers)
+                log("专用 Chrome 调试页面暂不可用", port=port, error=str(exc))
+                results.update({
+                    advertiser_id: {"main_account": account["name"], "main_account_id": account["id"],
+                                    "advertiser_id": advertiser_id, "errors": 1, "error": str(exc)}
+                    for advertiser_id in advertisers
+                })
+            else:
+                if not once:
+                    retry_blocked_preview_tabs(state, port)
+                log("开始检测主账户", main_account=account["name"], main_account_id=account["id"],
+                    port=port, advertisers=advertisers)
+                for advertiser_id in advertisers:
+                    scan(advertiser_id)
+            if recovery is not None and not once:
+                recovery.after_scan(acct_config, state, advertisers, timed_out, responses, scan)
             if preview_enabled:
                 start_queued_previews(state, port, {advertiser_id: job[0] for advertiser_id, job in browser_jobs.items()})
             for advertiser_id, (_, observed_units, complete, item) in browser_jobs.items():
@@ -1433,8 +1770,7 @@ def run_cycle_sequential(config, state, accounts, once=False, no_close=False, *,
             log("主账户浏览器启动或检测失败", main_account=account["name"], main_account_id=account["id"], error=str(exc), traceback=traceback.format_exc())
             summaries.append({"main_account": account["name"], "main_account_id": account["id"], "advertiser_id": "", "errors": 1, "error": str(exc)})
             save_state(state)
-        if recovery is not None and not once:
-            recovery.after_scan(acct_config, state, advertisers, timed_out, responses)
+        summaries.extend(results.values())
     with STATE_WRITE_LOCK:
         state["last_cycle"] = {"time": now_text(), "summary": summaries}
     save_state(state)
