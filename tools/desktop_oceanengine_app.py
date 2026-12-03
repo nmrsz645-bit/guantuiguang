@@ -25,7 +25,7 @@ from config_validation import enabled_main_accounts, validate_monitor_config
 
 
 CREATE_NO_WINDOW = 0x08000000
-APP_VERSION = "1.3.18"
+APP_VERSION = "1.3.19"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 EXE_DIR = Path(sys.executable).resolve().parent
 APP_DIR = (EXE_DIR.parent if EXE_DIR.name.lower() == "app" else EXE_DIR) if IS_FROZEN else Path(__file__).resolve().parents[1]
@@ -525,7 +525,7 @@ def main():
         if args.report is None:
             return 2
         for name in ("requests", "websocket", "dotenv", "tkinter", "unit_preview_browser", "preview_tabs",
-                     "unit_list_refresh", "dedicated_chrome_restart"):
+                     "unit_list_refresh", "dedicated_chrome_restart", "preview_qr_evidence"):
             importlib.import_module(name)
         importlib.import_module("ssl").create_default_context()
         tk.Tcl()
