@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -34,7 +35,10 @@ CONFIG_FILE = ROOT / "config.json"
 STATE_WRITE_LOCK = threading.Lock()
 STATE_SAVE_PENDING = threading.Event()
 STATE_REPLACE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
-TOKEN_REFRESH_LOCK = threading.Lock()
+TOKEN_REFRESH_REUSE_SECONDS = 60
+_token_file_locks_lock = threading.Lock()
+_token_file_locks = {}
+_recent_token_refreshes = {}
 LOG_DIR = ROOT / "rizhi"
 DATA_DIR = ROOT / "data"
 MAIN_LOG = LOG_DIR / "monitor.log"
@@ -57,6 +61,10 @@ PREVIEW_TAB_CLOSE_REVISION = 2
 PREVIEW_TAB_CLOSE_RETRY_SECONDS = 40
 PREVIEW_TABS_PER_BROWSER = 3
 LISTING_REFRESH_SECONDS = 40
+QR_REQUEST_TIMEOUT_SECONDS = 8
+QR_REQUEST_RESPONSE_GRACE_SECONDS = 2
+BROWSER_HEALTH_PROBE_SECONDS = 3
+MINIMUM_SCAN_REST_SECONDS = 10
 CHROME_TIMEOUT_RESTART_THRESHOLD = 3
 CHROME_RESTART_MAX_ATTEMPTS = 3
 CHROME_RESTART_COOLDOWN_SECONDS = 180
@@ -87,7 +95,7 @@ class BrowserTimeoutRecovery:
         self.timeouts[browser] = consecutive
         if responses == len(advertisers):
             if self.attempts.pop(browser, 0):
-                log("专用 Chrome 的单元列表接口已恢复响应", port=port)
+                log("专用 Chrome 已恢复响应", port=port)
             self.last_attempt.pop(browser, None)
             return
         if max(consecutive.values(), default=0) < CHROME_TIMEOUT_RESTART_THRESHOLD:
@@ -102,7 +110,7 @@ class BrowserTimeoutRecovery:
         self.attempts[browser] = attempts
         self.last_attempt[browser] = now
         self.timeouts[browser] = {}
-        log("连续读取单元列表超时，正在重开专用 Chrome", port=port, attempt=attempts,
+        log("扫描时连续等待浏览器超时，正在重开专用 Chrome", port=port, attempt=attempts,
             timeout_rounds=max(consecutive.values()))
         try:
             restart_chrome(config, state, advertisers)
@@ -603,23 +611,36 @@ class Cdp:
         result = reply.get("result") or {}
         return result.get("value", result)
 
-    def fetch_json(self, path, method="GET", body=None):
+    def fetch_json(self, path, method="GET", body=None, *, request_timeout=None):
         body_js = "undefined" if body is None else json.dumps(body, ensure_ascii=False)
+        deadline_ms = 0 if request_timeout is None else request_timeout * 1000
         expr = f"""
         (async () => {{
-          const resp = await fetch({json.dumps(path)}, {{
-            method: {json.dumps(method)},
-            credentials: 'include',
-            headers: {{'content-type': 'application/json'}},
-            body: {body_js} === undefined ? undefined : JSON.stringify({body_js})
-          }});
-          const text = await resp.text();
-          let data = null;
-          try {{ data = JSON.parse(text); }} catch(e) {{ data = {{raw: text}}; }}
-          return {{ok: resp.ok, status: resp.status, data}};
+          const controller = {deadline_ms} ? new AbortController() : null;
+          const timer = controller ? setTimeout(() => controller.abort(), {deadline_ms}) : null;
+          try {{
+            const resp = await fetch({json.dumps(path)}, {{
+              method: {json.dumps(method)},
+              credentials: 'include',
+              headers: {{'content-type': 'application/json'}},
+              body: {body_js} === undefined ? undefined : JSON.stringify({body_js}),
+              signal: controller?.signal
+            }});
+            const text = await resp.text();
+            let data = null;
+            try {{ data = JSON.parse(text); }} catch(e) {{ data = {{raw: text}}; }}
+            return {{ok: resp.ok, status: resp.status, data}};
+          }} catch (error) {{
+            if (!controller?.signal.aborted) throw error;
+            return {{ok: false, status: null, data: null, timed_out: true}};
+          }} finally {{
+            if (timer !== null) clearTimeout(timer);
+          }}
         }})()
         """
-        return self.eval(expr)
+        if request_timeout is None:
+            return self.eval(expr)
+        return self.eval(expr, timeout=request_timeout + QR_REQUEST_RESPONSE_GRACE_SECONDS)
 
 
 def today_range():
@@ -655,11 +676,13 @@ def preview_info(cdp, advertiser_id, promotion_id, auto_ad_id):
         "promotion_id": str(promotion_id),
         "ad_id": str(auto_ad_id or promotion_id),
     })
-    return cdp.fetch_json(f"/superior/api/promote/ads/get_preview_info?{params}", "GET")
+    return cdp.fetch_json(
+        f"/superior/api/promote/ads/get_preview_info?{params}", "GET",
+        request_timeout=QR_REQUEST_TIMEOUT_SECONDS,
+    )
 
 
-def token_data(config):
-    token_file = ROOT / config.get("token_file", "oceanengine_tokens.json")
+def token_data(token_file):
     if not token_file.exists():
         raise RuntimeError(f"缺少授权文件: {token_file}")
     data = json.loads(token_file.read_text(encoding="utf-8-sig"))
@@ -667,44 +690,71 @@ def token_data(config):
     refresh = ((data.get("token_response") or {}).get("data") or {}).get("refresh_token")
     if not token:
         raise RuntimeError("授权文件里没有 access_token，请重新授权")
-    return token, refresh, token_file, data
+    return token, refresh, data
 
 
-def refresh_token(config):
-    # Several advertiser workers may share one main-account token file.
-    with TOKEN_REFRESH_LOCK:
-        return _refresh_token_locked(config)
+def refresh_token(config, *, rejected_token=None):
+    token_file = (ROOT / config.get("token_file", "oceanengine_tokens.json")).resolve()
+    cache_key = token_file, str(config.get("app_id") or "")
+    with _token_file_locks_lock:
+        file_lock = _token_file_locks.setdefault(token_file, threading.Lock())
+    with file_lock:
+        token, refresh, saved = token_data(token_file)
+        if rejected_token is not None and token != rejected_token:
+            return token
+        snapshot = token, refresh, saved.get("saved_at")
+        cached = _recent_token_refreshes.get(cache_key)
+        if rejected_token is None and cached and cached[0] == snapshot and time.monotonic() < cached[1]:
+            return token
+        _recent_token_refreshes.pop(cache_key, None)
+        if not refresh:
+            return token
+        return _refresh_token_locked(config, token_file, saved, token, refresh, cache_key)
 
 
-def _refresh_token_locked(config):
-    token, refresh, token_file, saved = token_data(config)
-    if not refresh:
-        return token
+def _refresh_token_locked(config, token_file, saved, token, refresh, cache_key):
     body = {
         "app_id": config["app_id"],
         "secret": config["app_secret"],
         "grant_type": "refresh_token",
         "refresh_token": refresh,
     }
+    requested_at = time.monotonic()
     result = http_json(f"{OPEN_API_BASE}/open_api/oauth2/refresh_token/", method="POST", body=body, timeout=30)
-    if result.get("code") == 0 and (result.get("data") or {}).get("access_token"):
+    # Authorization can be imported in the desktop process while the request is in flight.
+    current_token, _, current = token_data(token_file)
+    if current != saved:
+        return current_token
+    if not isinstance(result, dict):
+        log("access_token 刷新返回格式异常，继续使用旧 token")
+        return token
+    payload = result.get("data")
+    if result.get("code") == 0 and isinstance(payload, dict) and payload.get("access_token"):
         saved["token_response"] = result
         saved["saved_at"] = now_text()
         token_file.parent.mkdir(parents=True, exist_ok=True)
         token_file.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            expires_in = float(payload.get("expires_in", TOKEN_REFRESH_REUSE_SECONDS))
+        except (TypeError, ValueError, OverflowError):
+            expires_in = TOKEN_REFRESH_REUSE_SECONDS
+        reuse_for = min(TOKEN_REFRESH_REUSE_SECONDS, max(0, expires_in))
+        access_token = payload["access_token"]
+        _recent_token_refreshes[cache_key] = (
+            (access_token, payload.get("refresh_token"), saved["saved_at"]), requested_at + reuse_for,
+        )
         write_auth_status("正常", "access_token 已自动刷新")
         log("access_token 已刷新")
-        return result["data"]["access_token"]
+        return access_token
     if is_refresh_invalid(result):
-        write_auth_status("需要重新授权", result.get("message") or "refresh_token 已失效")
-        log("refresh_token 已失效，已停止本轮关推广，请运行重新授权并写入.bat", code=result.get("code"), api_message=result.get("message"), http_status=result.get("http_status"))
+        write_auth_status("需要重新授权", "refresh_token 已失效")
+        log("refresh_token 已失效，已停止本轮关推广，请运行重新授权并写入.bat", code=result.get("code"), http_status=result.get("http_status"))
         raise AuthRequired("refresh_token 已失效，请运行 重新授权并写入.bat")
-    log("access_token 刷新失败，继续使用旧 token", code=result.get("code"), api_message=result.get("message"), http_status=result.get("http_status"))
+    log("access_token 刷新失败，继续使用旧 token", code=result.get("code"), http_status=result.get("http_status"))
     return token
 
 
 def close_unit_open_api(config, advertiser_id, promotion_id):
-    access_token = refresh_token(config)
     body = {
         "advertiser_id": int(advertiser_id),
         "data": [
@@ -714,9 +764,32 @@ def close_unit_open_api(config, advertiser_id, promotion_id):
             }
         ],
     }
-    headers = {"Access-Token": access_token}
-    result = http_json(f"{OPEN_API_BASE}/open_api/v3.0/promotion/status/update/", method="POST", body=body, headers=headers, timeout=30)
+
+    def send_close(access_token):
+        return http_json(
+            f"{OPEN_API_BASE}/open_api/v3.0/promotion/status/update/", method="POST", body=body,
+            headers={"Access-Token": access_token}, timeout=30,
+        )
+
+    access_token = refresh_token(config)
+    result = send_close(access_token)
+    if isinstance(result, dict) and str(result.get("code")) == "40105":
+        replacement = refresh_token(config, rejected_token=access_token)
+        if replacement != access_token:
+            log("关闭单元的凭证被拒绝，已取得新凭证，重试一次", advertiser_id=advertiser_id,
+                promotion_id=promotion_id, code=40105)
+            return send_close(replacement)
     return result
+
+
+def close_result_confirms_unit(result, promotion_id):
+    if result.get("code") != 0:
+        return False
+    details = result.get("data")
+    if not isinstance(details, dict) or details.get("errors"):
+        return False
+    confirmed = details.get("promotion_ids")
+    return isinstance(confirmed, list) and any(str(item) == str(promotion_id) for item in confirmed)
 
 
 def is_unit_open(ad):
@@ -1192,11 +1265,23 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
                 try:
                     prev = preview_info(cdp, advertiser_id, promotion_id, auto_ad_id)
                 except Exception as exc:
+                    if isinstance(exc, BrowserCommandTimeout):
+                        # Abort this scan if even a local browser command cannot return.
+                        # A slow QR request alone does not prevent checking later units.
+                        try:
+                            cdp.eval("1", timeout=BROWSER_HEALTH_PROBE_SECONDS)
+                        except BrowserCommandTimeout:
+                            raise
+                        except Exception:
+                            pass
                     prev = {}
                     log("二维码查询异常", advertiser_id=advertiser_id, promotion_id=promotion_id, error=type(exc).__name__)
                 result = preview_status(prev)
                 response = prev if isinstance(prev, dict) else {}
                 outer = response_data_dict(response)
+                preview_code = outer.get("code", preview_payload_dict(response).get("code"))
+                if response.get("timed_out"):
+                    preview_code = "request_timeout"
                 slot = active.get(promotion_id)
                 if (
                     result == "ready" and not once and preview_enabled and slot
@@ -1211,7 +1296,7 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
                     unit_state["last_preview_response"] = {
                         "ok": response.get("ok"),
                         "status": response.get("status"),
-                        "code": outer.get("code", preview_payload_dict(response).get("code")),
+                        "code": preview_code,
                         "has_preview_url": result == "ready",
                     }
                     if result == "ready":
@@ -1244,7 +1329,8 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
 
                 if result == "error":
                     errors += 1
-                    log("未能确认二维码状态", advertiser_id=advertiser_id, promotion_id=promotion_id, status=response.get("status"), code=outer.get("code"))
+                    log("未能确认二维码状态", advertiser_id=advertiser_id, promotion_id=promotion_id,
+                        status=response.get("status"), code=preview_code)
                     continue
                 if result == "pending":
                     log("二维码未生成，本轮继续等待", advertiser_id=advertiser_id, promotion_id=promotion_id, auto_ad_id=auto_ad_id)
@@ -1258,20 +1344,31 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
                 if STATE_SAVE_PENDING.is_set():
                     continue
                 close_result = close_unit_open_api(config, advertiser_id, promotion_id)
+                if not isinstance(close_result, dict):
+                    close_result = {
+                        "code": "invalid_response",
+                        "message": "关闭接口未返回 JSON 对象",
+                        "result_type": type(close_result).__name__,
+                    }
                 if is_refresh_invalid(close_result):
                     write_auth_status("需要重新授权", close_result.get("message") or "关闭接口提示授权失效")
                     raise AuthRequired("巨量授权已失效，请运行 重新授权并写入.bat")
+                closed = close_result_confirms_unit(close_result, promotion_id)
                 with STATE_WRITE_LOCK:
                     unit_state["last_close_attempt_at"] = now_text()
                     unit_state["last_close_result"] = close_result
-                    if close_result.get("code") == 0:
+                    if closed:
                         unit_state["closed_at"] = now_text()
-                if close_result.get("code") == 0:
+                if closed:
                     closed_count += 1
                     log("已关闭单元开关", advertiser_id=advertiser_id, promotion_id=promotion_id, name=summary["name"], result=close_result.get("data"))
                 else:
                     errors += 1
-                    log("关闭单元失败", advertiser_id=advertiser_id, promotion_id=promotion_id, code=close_result.get("code"), api_message=close_result.get("message"), http_status=close_result.get("http_status"), result=close_result)
+                    code = close_result.get("code")
+                    message = "平台未确认该单元已关闭" if code == 0 else close_result.get("message")
+                    log("关闭单元失败", advertiser_id=advertiser_id, promotion_id=promotion_id,
+                        code=code, api_message=message, http_status=close_result.get("http_status"),
+                        result=close_result)
                 save_state(state)
             last_page = page >= total_pages if total_pages is not None else len(ads) < page_size
             if last_page:
@@ -1495,6 +1592,11 @@ def sleep_with_heartbeat(total_seconds, label):
             log("监控心跳", status=label, remaining_seconds=remaining)
 
 
+def cycle_wait_seconds(interval, elapsed):
+    interval = max(0, interval)
+    return max(min(interval, MINIMUM_SCAN_REST_SECONDS), math.ceil(interval - elapsed))
+
+
 def main():
     if sys.stdout is not None:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -1523,6 +1625,7 @@ def main():
         log("监控启动", root=str(ROOT), main_accounts=[{"id": a["id"], "name": a["name"], "advertisers": a["advertiser_ids"], "port": a["chrome_debug_port"]} for a in accounts], interval_seconds=interval, dry_run=bool(config.get("dry_run")), no_close=args.no_close, auto_preview_enabled=config.get("auto_preview_enabled") is True, auto_preview_wait_minutes=preview_wait_minutes(config))
         recovery = BrowserTimeoutRecovery()
         while True:
+            cycle_started = time.monotonic()
             try:
                 # Authorization import can update advertiser IDs while the monitor is running.
                 latest_config = load_config()
@@ -1557,8 +1660,9 @@ def main():
                 if STATE_SAVE_PENDING.is_set() or any(int(item.get("errors") or 0) > 0 for item in summaries):
                     return 2
                 break
-            log("等待下轮检测", seconds=interval)
-            sleep_with_heartbeat(interval, "等待下轮检测")
+            wait = cycle_wait_seconds(interval, time.monotonic() - cycle_started)
+            log("等待下轮检测", seconds=wait)
+            sleep_with_heartbeat(wait, "等待下轮检测")
     finally:
         release_lock()
 

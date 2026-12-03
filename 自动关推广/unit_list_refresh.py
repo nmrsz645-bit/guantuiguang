@@ -6,6 +6,7 @@ import time
 
 RELOAD_TIMEOUT_SECONDS = 8
 RELOAD_POLL_SECONDS = 0.2
+PAGE_GUARD_TIMEOUT_SECONDS = 3
 
 _PAGE_STATE = r"""
 ({advertiserId, guard}) => {
@@ -44,9 +45,9 @@ _PAGE_STATE = r"""
 """
 
 
-def _page_state(cdp, advertiser_id, *, guard=False):
+def _page_state(cdp, advertiser_id, *, timeout, guard=False):
     args = json.dumps({"advertiserId": advertiser_id, "guard": guard})
-    result = cdp.eval(f"({_PAGE_STATE})({args})")
+    result = cdp.eval(f"({_PAGE_STATE})({args})", timeout=timeout)
     return result if isinstance(result, dict) else {}
 
 
@@ -55,27 +56,36 @@ def refresh_unit_list(cdp, advertiser_id):
     advertiser_id = str(advertiser_id)
     if not advertiser_id.isascii() or not advertiser_id.isdigit():
         return "unavailable"
+    deadline = time.monotonic() + RELOAD_TIMEOUT_SECONDS
     try:
-        before = _page_state(cdp, advertiser_id, guard=True)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "failed"
+        before = _page_state(cdp, advertiser_id, timeout=min(PAGE_GUARD_TIMEOUT_SECONDS, remaining), guard=True)
         if before.get("status") != "current":
             return "deferred" if before.get("status") == "deferred" else "unavailable"
         origin = before.get("timeOrigin")
         if not isinstance(origin, (int, float)) or not before.get("ready"):
             return "deferred"
-        cdp.command("Page.reload", {"ignoreCache": True})
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "failed"
+        cdp.command("Page.reload", {"ignoreCache": True}, timeout=remaining)
     except Exception:
         return "failed"
 
-    deadline = time.monotonic() + RELOAD_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            after = _page_state(cdp, advertiser_id)
+            after = _page_state(cdp, advertiser_id, timeout=remaining)
         except Exception:
             # Reload can briefly dispose of the JavaScript execution context.
             after = {}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         after_origin = after.get("timeOrigin")
         if (after.get("status") == "current" and after.get("ready")
                 and isinstance(after_origin, (int, float)) and after_origin != origin):
             return "refreshed"
-        time.sleep(RELOAD_POLL_SECONDS)
+        time.sleep(min(RELOAD_POLL_SECONDS, remaining))
     return "failed"

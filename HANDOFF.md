@@ -1,6 +1,6 @@
 # 自动关推广：维护与跨电脑交接
 
-**1.3.16** 为单元列表读取添加 Chrome 超时恢复。同一账户连续 3 轮超时后重开对应专用 Chrome，沿用本机浏览器资料，下一轮继续监控。代码仓库 `https://github.com/nmrsz645-bit/guantuiguang.git`，正式开发分支 main。上传、网站上架和客户端更新步骤见 [发布指南](docs/RELEASE-GUIDE.md)，其中的 1.3.0 是已发布示例。用户操作和本机数据规则见 [README](README.md)、[AGENTS](AGENTS.md)。
+**1.3.17** 为页面刷新和二维码查询设置限时，按检测开始时间计算轮间等待，在短时间内复用已经成功刷新的授权，并按单元 ID 核对关闭回执。现有 Chrome 超时恢复继续处理列表或浏览器连续失去响应的情况。代码仓库 `https://github.com/nmrsz645-bit/guantuiguang.git`，正式开发分支 main。上传、网站上架和客户端更新步骤见 [发布指南](docs/RELEASE-GUIDE.md)，其中的 1.3.0 是已发布示例。用户操作和本机数据规则见 [README](README.md)、[AGENTS](AGENTS.md)。
 
 2026-11-19 已完成网站上架和产品更新清单发布，包来自 `16a3bb6ef1fc70ffb17150f13c5d4f11c4465f8f`，38 项离线测试与真实 EXE 隔离升级/回退通过；详见 [本次验收](docs/validation/2026-11-19-v1.3.0.md)。GitHub Release 暂无二进制附件（上传网络超时），正式下载走已回下载验哈希的国内包。
 

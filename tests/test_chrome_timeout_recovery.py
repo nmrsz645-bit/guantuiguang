@@ -71,7 +71,9 @@ class BrowserTimeoutRecoveryTests(unittest.TestCase):
         self.deps["monitor_stopping"].return_value = False
         self.deps["save_state"].return_value = True
         self.deps["restart_chrome"].return_value = 9401
-        self.deps["close_unit_open_api"].return_value = {"code": 0}
+        self.deps["close_unit_open_api"].return_value = {
+            "code": 0, "data": {"promotion_ids": [501], "errors": []},
+        }
         self.deps["preview_info"].return_value = {
             "ok": True, "status": 200,
             "data": {"code": 0, "data": {"preview_url": "https://example.invalid/qr"}},

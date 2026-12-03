@@ -140,7 +140,7 @@ def main():
     sha = sha256_file(archive)
     manifest = {
         "productId": PRODUCT, "version": version, "url": package_url(version), "sha256": sha,
-        "notes": "读取单元列表连续超时 3 轮后自动重开对应的专用 Chrome，重开后继续监控。",
+        "notes": "缩短页面和二维码查询等待，减少重复刷新授权，逐个核对推广关闭结果。",
     }
     (RELEASES_DIR / f"{PRODUCT}-{version}-latest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     site = {"productId": PRODUCT, "version": version, "sha256": sha, "fullPackageUrl": package_url(version)}

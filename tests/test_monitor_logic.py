@@ -313,7 +313,7 @@ class MonitorPreviewTests(unittest.TestCase):
 
     def close_unit(self, _config, _advertiser_id, promotion_id):
         self.actions.append(("close_unit", promotion_id))
-        return {"code": 0}
+        return {"code": 0, "data": {"promotion_ids": [promotion_id], "errors": []}}
 
     def test_toggle_preserves_the_previous_wait_and_starts_no_new_timers_while_off(self):
         pending_key = f"{self.ADVERTISER_ID}:{self.WAITING_UNIT_ID}"
