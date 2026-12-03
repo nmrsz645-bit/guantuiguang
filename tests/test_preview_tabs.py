@@ -108,6 +108,20 @@ class PreviewTabCloseTests(unittest.TestCase):
         self.verify.assert_not_called()
         self.request.assert_not_called()
 
+    def test_close_restored_tab_only_with_matching_account_marker_and_local_debugger(self):
+        restored = {
+            **self.target(fragment=f"#{self.MARKER}"),
+            "id": "restored-preview",
+            "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.PORT}/devtools/page/restored-preview",
+        }
+        self.targets.return_value = [
+            {**self.target(advertiser="2002", fragment=f"#{self.MARKER}"), "id": "other-account"},
+            restored,
+        ]
+        self.assertTrue(self.close())
+        self.verify.assert_not_called()
+        self.request.assert_called_once_with(self.PORT, "/json/close/restored-preview")
+
     def test_physical_cap_includes_marked_orphans_and_deduplicates_recorded_targets(self):
         self.targets.return_value = [
             {**self.target(fragment=f"#{self.MARKER}"), "id": "known-marked"},

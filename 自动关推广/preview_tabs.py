@@ -134,9 +134,20 @@ def find_preview_tab(port, advertiser_id, metadata):
 def close_preview_tab(port, advertiser_id, metadata, *, verify_owned=None):
     """Close the recorded tab if its URL marker or active preview proves ownership."""
     target_id, marker = _metadata(metadata)
-    target = next((item for item in _targets(port) if item.get("id") == target_id), None)
+    targets = _targets(port)
+    target = next((item for item in targets if item.get("id") == target_id), None)
     if target is None:
-        return True
+        # Chrome can restore the marked page with a new target ID after a restart.
+        restored = [
+            item for item in targets
+            if TARGET_ID.fullmatch(str(item.get("id") or ""))
+            and _owned(item, advertiser_id, marker) and _local_debugger(item, port)
+        ]
+        if len(restored) != 1:
+            return not restored
+        target = restored[0]
+        target_id = target["id"]
+        verify_owned = None
     url = _account_page_url(target, advertiser_id)
     if url is None:
         return False

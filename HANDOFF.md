@@ -1,6 +1,6 @@
 # 自动关推广：维护与跨电脑交接
 
-**1.3.15** 可设置点击预览前等待的分钟数，默认 5，并在首页通过「更多工具」提供刷新状态及授权等操作。代码仓库 `https://github.com/nmrsz645-bit/guantuiguang.git`，正式开发分支 main。上传、网站上架和客户端更新步骤见 [发布指南](docs/RELEASE-GUIDE.md)，其中的 1.3.0 是已发布示例。用户操作和本机数据规则见 [README](README.md)、[AGENTS](AGENTS.md)。
+**1.3.16** 为单元列表读取添加 Chrome 超时恢复。同一账户连续 3 轮超时后重开对应专用 Chrome，沿用本机浏览器资料，下一轮继续监控。代码仓库 `https://github.com/nmrsz645-bit/guantuiguang.git`，正式开发分支 main。上传、网站上架和客户端更新步骤见 [发布指南](docs/RELEASE-GUIDE.md)，其中的 1.3.0 是已发布示例。用户操作和本机数据规则见 [README](README.md)、[AGENTS](AGENTS.md)。
 
 2026-11-19 已完成网站上架和产品更新清单发布，包来自 `16a3bb6ef1fc70ffb17150f13c5d4f11c4465f8f`，38 项离线测试与真实 EXE 隔离升级/回退通过；详见 [本次验收](docs/validation/2026-11-19-v1.3.0.md)。GitHub Release 暂无二进制附件（上传网络超时），正式下载走已回下载验哈希的国内包。
 
@@ -23,6 +23,7 @@
 | tools/account_balance.py | 读取已配置的投放账户，使用对应账户的授权查询余额。 |
 | tools/account_balance_ui.py | 桌面 EXE 和源码 GUI 共用的账户余额表、自动查询和手动刷新。 |
 | 自动关推广/monitor_oceanengine_units.py | 巨量读取/二维码/关闭规则、状态、日志、授权失败处理。 |
+| 自动关推广/dedicated_chrome_restart.py | 核对 Windows Chrome 进程的端口和资料目录，关闭对应专用浏览器以便监控重开。 |
 | 自动关推广/main_accounts.py、import_account_texts.py | 主账户规范化、浏览器分配、文本账户/授权导入。 |
 | tools/account_config_ui.py、config_validation.py | 配置界面及账户/端口/投放 ID 校验。 |
 | tools/monitor_oceanengine_supervisor.py | 源码模式守护进程；业务异常重启与有限重试仍需持续审查。 |

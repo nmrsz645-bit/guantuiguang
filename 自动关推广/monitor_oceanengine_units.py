@@ -15,6 +15,7 @@ from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from dedicated_chrome_restart import stop_dedicated_chrome
 from preview_settings import preview_wait_minutes
 from preview_tabs import close_preview_tab, create_preview_tab, find_preview_tab, is_preview_tab
 from unit_list_refresh import refresh_unit_list
@@ -56,6 +57,9 @@ PREVIEW_TAB_CLOSE_REVISION = 2
 PREVIEW_TAB_CLOSE_RETRY_SECONDS = 40
 PREVIEW_TABS_PER_BROWSER = 3
 LISTING_REFRESH_SECONDS = 40
+CHROME_TIMEOUT_RESTART_THRESHOLD = 3
+CHROME_RESTART_MAX_ATTEMPTS = 3
+CHROME_RESTART_COOLDOWN_SECONDS = 180
 _listing_refresh_times = {}
 _preview_starting_ports = set()
 _last_log_cleanup = 0.0
@@ -63,6 +67,52 @@ _last_log_cleanup = 0.0
 
 class AuthRequired(RuntimeError):
     pass
+
+
+class BrowserCommandTimeout(RuntimeError):
+    pass
+
+
+class BrowserTimeoutRecovery:
+    def __init__(self):
+        self.timeouts = {}
+        self.attempts = {}
+        self.last_attempt = {}
+
+    def after_scan(self, config, state, advertisers, timed_out, responses):
+        port = config["chrome_debug_port"]
+        browser = port, config["chrome_profile_dir"]
+        previous = self.timeouts.get(browser, {})
+        consecutive = {item: previous.get(item, 0) + 1 for item in timed_out}
+        self.timeouts[browser] = consecutive
+        if responses == len(advertisers):
+            if self.attempts.pop(browser, 0):
+                log("专用 Chrome 的单元列表接口已恢复响应", port=port)
+            self.last_attempt.pop(browser, None)
+            return
+        if max(consecutive.values(), default=0) < CHROME_TIMEOUT_RESTART_THRESHOLD:
+            return
+        attempts = self.attempts.get(browser, 0)
+        if attempts >= CHROME_RESTART_MAX_ATTEMPTS or monitor_stopping():
+            return
+        now = time.monotonic()
+        if browser in self.last_attempt and now - self.last_attempt[browser] < CHROME_RESTART_COOLDOWN_SECONDS:
+            return
+        attempts += 1
+        self.attempts[browser] = attempts
+        self.last_attempt[browser] = now
+        self.timeouts[browser] = {}
+        log("连续读取单元列表超时，正在重开专用 Chrome", port=port, attempt=attempts,
+            timeout_rounds=max(consecutive.values()))
+        try:
+            restart_chrome(config, state, advertisers)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            log("专用 Chrome 自动重开未完成，继续定时检测", port=port, attempt=attempts,
+                reason=str(exc) if type(exc) is RuntimeError else type(exc).__name__)
+        else:
+            log("专用 Chrome 已重开，下轮继续读取单元列表", port=port, attempt=attempts)
+        if attempts == CHROME_RESTART_MAX_ATTEMPTS:
+            log("专用 Chrome 本次故障已用完自动重开次数，继续定时检测", port=port, attempts=attempts)
 
 
 def now_text():
@@ -438,8 +488,24 @@ def ensure_chrome(config, first_advertiser):
             if devtools_targets(port):
                 return port
         except Exception:
-            time.sleep(1)
+            pass
+        time.sleep(1)
     raise RuntimeError("专用 Chrome 启动失败，请先运行 打开巨量登录.bat")
+
+
+def monitor_stopping():
+    return any((DATA_DIR / name).exists() for name in ("desktop-stop.flag", "stop-supervisor.flag"))
+
+
+def restart_chrome(config, state, advertisers):
+    if monitor_stopping():
+        raise RuntimeError("监控正在停止")
+    port = config["chrome_debug_port"]
+    stop_dedicated_chrome(port, ROOT / config["chrome_profile_dir"])
+    reschedule_interrupted_previews(state, port, advertisers)
+    if monitor_stopping():
+        raise RuntimeError("监控正在停止")
+    ensure_chrome(config, advertisers[0])
 
 
 class Cdp:
@@ -517,13 +583,13 @@ class Cdp:
             try:
                 res = json.loads(self.ws.recv())
             except (websocket.WebSocketTimeoutException, TimeoutError) as exc:
-                raise RuntimeError(f"浏览器接口等待超时 {timeout} 秒，已跳过本轮") from exc
+                raise BrowserCommandTimeout(f"浏览器接口等待超时 {timeout} 秒，已跳过本轮") from exc
             if res.get("id") != msg_id:
                 continue
             if res.get("error"):
                 raise RuntimeError("浏览器未能执行请求")
             return res.get("result") or {}
-        raise RuntimeError("CDP 执行超时")
+        raise BrowserCommandTimeout("CDP 执行超时")
 
     def eval(self, expression, *, timeout=45):
         reply = self.command("Runtime.evaluate", {
@@ -733,6 +799,29 @@ def active_preview_slots(state, advertiser_id):
             task = primary[advertiser_id]
             slots[task["promotion_id"]] = (primary, advertiser_id, task)
         return slots
+
+
+def reschedule_interrupted_previews(state, port, advertisers):
+    with STATE_WRITE_LOCK:
+        units = state.get("units", {})
+        primary = state.get("active_previews", {})
+        for advertiser_id in advertisers:
+            task = primary.pop(advertiser_id, None)
+            if task:
+                wait = units.get(f"{advertiser_id}:{task['promotion_id']}", {}).get("qr_wait", {})
+                wait.pop("previewed", None)
+        for task in state.get("active_preview_tabs", {}).values():
+            if task["port"] == port:
+                wait = units.get(f"{task['advertiser_id']}:{task['promotion_id']}", {}).get("qr_wait", {})
+                wait.pop("previewed", None)
+                task["close_at"] = 0
+                task.pop("next_close_at", None)
+        for task in state.get("blocked_preview_tabs", {}).values():
+            if task["port"] == port:
+                task["retry_at"] = 0
+        for key in list(_listing_refresh_times):
+            if key[0] == port:
+                del _listing_refresh_times[key]
 
 
 def record_blocked_preview_tab(state, advertiser_id, port, tab, promotion_id):
@@ -1207,12 +1296,14 @@ def scan_advertiser(config, state, port, advertiser_id, once=False, no_close=Fal
     return result
 
 
-def run_cycle_sequential(config, state, accounts, once=False, no_close=False):
+def run_cycle_sequential(config, state, accounts, once=False, no_close=False, *, recovery=None):
     summaries = []
     preview_enabled = config.get("auto_preview_enabled") is True
     for account in accounts:
         acct_config = account_config(config, account)
         advertisers = account["advertiser_ids"]
+        timed_out = set()
+        responses = 0
         try:
             port = ensure_chrome(acct_config, advertisers[0])
             if not once:
@@ -1228,7 +1319,10 @@ def run_cycle_sequential(config, state, accounts, once=False, no_close=False):
                     item["main_account"] = account["name"]
                     item["main_account_id"] = account["id"]
                     summaries.append(item)
+                    responses += 1
                 except Exception as exc:
+                    if isinstance(exc, BrowserCommandTimeout):
+                        timed_out.add(advertiser_id)
                     log("检测账号失败", main_account=account["name"], main_account_id=account["id"], advertiser_id=str(advertiser_id), error=str(exc), traceback=traceback.format_exc())
                     summaries.append({"main_account": account["name"], "main_account_id": account["id"], "advertiser_id": str(advertiser_id), "errors": 1, "error": str(exc)})
                 save_state(state)
@@ -1242,6 +1336,8 @@ def run_cycle_sequential(config, state, accounts, once=False, no_close=False):
             log("主账户浏览器启动或检测失败", main_account=account["name"], main_account_id=account["id"], error=str(exc), traceback=traceback.format_exc())
             summaries.append({"main_account": account["name"], "main_account_id": account["id"], "advertiser_id": "", "errors": 1, "error": str(exc)})
             save_state(state)
+        if recovery is not None and not once:
+            recovery.after_scan(acct_config, state, advertisers, timed_out, responses)
     with STATE_WRITE_LOCK:
         state["last_cycle"] = {"time": now_text(), "summary": summaries}
     save_state(state)
@@ -1315,14 +1411,17 @@ def retry_blocked_preview_tabs(state, port=None):
         save_state(state)
 
 
-def run_cycle(config, state, accounts, once=False, no_close=False):
+def run_cycle(config, state, accounts, once=False, no_close=False, *, recovery=None):
     if not once:
         reconcile_preview_accounts(state, accounts)
     workers = max(1, int(config.get("parallel_browser_count", 3)))
     log("parallel advertiser scan", workers=workers, account_count=len(accounts), one_browser_per_advertiser=bool(config.get("one_browser_per_advertiser")))
     summaries = []
     with ThreadPoolExecutor(max_workers=min(workers, len(accounts))) as pool:
-        futures = [pool.submit(run_cycle_sequential, config, state, [account], once, no_close) for account in accounts]
+        futures = [
+            pool.submit(run_cycle_sequential, config, state, [account], once, no_close, recovery=recovery)
+            for account in accounts
+        ]
         for future in as_completed(futures):
             try:
                 summaries.extend(future.result())
@@ -1422,6 +1521,7 @@ def main():
                 time.sleep(max(1, interval))
         write_auth_status("正常", "监控已启动")
         log("监控启动", root=str(ROOT), main_accounts=[{"id": a["id"], "name": a["name"], "advertisers": a["advertiser_ids"], "port": a["chrome_debug_port"]} for a in accounts], interval_seconds=interval, dry_run=bool(config.get("dry_run")), no_close=args.no_close, auto_preview_enabled=config.get("auto_preview_enabled") is True, auto_preview_wait_minutes=preview_wait_minutes(config))
+        recovery = BrowserTimeoutRecovery()
         while True:
             try:
                 # Authorization import can update advertiser IDs while the monitor is running.
@@ -1441,7 +1541,7 @@ def main():
                 config = latest_config
                 accounts = latest_accounts
                 interval = int(config.get("check_interval_seconds", 40))
-                summaries = run_cycle(config, state, accounts, once=args.once, no_close=args.no_close)
+                summaries = run_cycle(config, state, accounts, once=args.once, no_close=args.no_close, recovery=recovery)
             except AuthRequired as exc:
                 log("授权失效，开始尝试自动重新获取", error=str(exc))
                 write_crash_log("授权失效，尝试自动重新获取", exc)
